@@ -4,6 +4,7 @@ project(prolink_cpp LANGUAGES CXX)
 
 add_library(prolink_cpp
   src/prolink.cpp
+  src/remotedb.cpp
 )
 
 target_include_directories(prolink_cpp PUBLIC

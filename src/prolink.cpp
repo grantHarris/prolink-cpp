@@ -42,6 +42,10 @@ constexpr size_t kOffsetBeatPitch = 0x55;
 constexpr size_t kOffsetBeatBpm = 0x5a;
 constexpr size_t kOffsetBeatWithinBar = 0x5c;
 
+constexpr size_t kOffsetStatusTrackDeviceId = 0x28;
+constexpr size_t kOffsetStatusTrackSlot = 0x29;
+constexpr size_t kOffsetStatusTrackType = 0x2a;
+constexpr size_t kOffsetStatusTrackId = 0x2c;
 constexpr size_t kOffsetStatusPitch = 0x8d;
 constexpr size_t kOffsetStatusBpm = 0x92;
 constexpr size_t kOffsetStatusFlags = 0x89;
@@ -474,6 +478,10 @@ bool ParseStatus(const uint8_t* data, size_t length, StatusInfo* out) {
   out->is_master = (flags & kStatusFlagMaster) != 0;
   out->is_synced = (flags & kStatusFlagSynced) != 0;
   out->is_playing = (flags & kStatusFlagPlaying) != 0;
+  out->track_device_id = data[kOffsetStatusTrackDeviceId];
+  out->track_slot = data[kOffsetStatusTrackSlot];
+  out->track_type = data[kOffsetStatusTrackType];
+  out->track_id = ReadBe32(data, kOffsetStatusTrackId);
   return true;
 }
 
@@ -1358,15 +1366,30 @@ struct Session::Impl {
   }
 
   // Periodically broadcast keep-alive packets on port 50000.
+  // Also sends unicast announces to each known device (helps on iOS
+  // where broadcast sends may be blocked).
   void AnnounceLoop() {
     if (config_.device_ip.empty()) {
       return;
     }
     const auto packet = BuildAnnouncePacket(config_);
-    const auto addr = MakeSockaddr(config_.announce_address, kAnnouncePort);
+    const auto broadcast_addr = MakeSockaddr(config_.announce_address, kAnnouncePort);
     while (running_) {
-      const ssize_t result = announce_socket_.SendTo(packet, addr);
+      // Try broadcast first
+      const ssize_t result = announce_socket_.SendTo(packet, broadcast_addr);
       RecordSendResult("announce", result, packet.size());
+
+      // Also send unicast to each known device (workaround for iOS
+      // broadcast restrictions)
+      {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        for (const auto& [num, record] : devices_) {
+          if (record.info.ip_address.empty()) continue;
+          const auto unicast_addr = MakeSockaddr(record.info.ip_address, kAnnouncePort);
+          announce_socket_.SendTo(packet, unicast_addr);
+        }
+      }
+
       std::this_thread::sleep_for(
           std::chrono::milliseconds(config_.announce_interval_ms));
     }

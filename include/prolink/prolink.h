@@ -156,6 +156,12 @@ struct StatusInfo {
   /// Whether this device reports itself as playing.
   bool is_playing = false;
 
+  /// Track identification from status packet
+  uint32_t track_id = 0;          // Rekordbox track ID (offset 0x2c in packet)
+  uint8_t track_device_id = 0;    // Device that loaded the track (offset 0x28)
+  uint8_t track_slot = 0;         // Media slot: 0=no track, 1=CD, 2=SD, 3=USB, 4=collection (offset 0x29)
+  uint8_t track_type = 0;         // Track type: 1=rekordbox, 2=unanalyzed, 5=CD (offset 0x2a)
+
   /// Compute effective BPM applying pitch to the track BPM, if available.
   std::optional<double> effective_bpm() const;
 };

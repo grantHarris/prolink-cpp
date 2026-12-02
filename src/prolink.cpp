@@ -755,9 +755,14 @@ struct Session::Impl {
   }
 
   bool Start() {
-    if (running_.exchange(true)) {
-      return true;
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (started_) {
+      if (running_) {
+        return true;
+      }
+      StopLocked();  // it stopped by itself (a replay ended): join, then start again
     }
+    running_ = true;
     start_error_.clear();
     std::string error;
     if (!config_.Validate(&error)) {
@@ -832,6 +837,7 @@ struct Session::Impl {
       replay_stream_.close();
       return false;
     }
+    started_ = true;
     try {
       recv_thread_ = std::thread([this]() { RecvLoop(); });
       beat_thread_ = std::thread([this]() { BeatLoop(); });
@@ -843,43 +849,41 @@ struct Session::Impl {
     } catch (const std::exception& ex) {
       start_error_ = std::string("thread start failed: ") + ex.what();
       LogError(start_error_, &config_);
-      running_ = false;
-      Stop();
+      StopLocked();
       return false;
     } catch (...) {
       start_error_ = "thread start failed: unknown error";
       LogError(start_error_, &config_);
-      running_ = false;
-      Stop();
+      StopLocked();
       return false;
     }
     return true;
   }
 
   void Stop() {
-    if (!running_.exchange(false)) {
+    if (OnWorkerThread()) {
+      // A callback runs on a worker thread, which cannot join itself. Tell the loops to end; the
+      // owner's Stop() or the destructor joins them.
+      RequestStop();
       return;
     }
-    state_cv_.notify_all();
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    StopLocked();
+  }
+
+  // Ends the loops, joins every thread, then closes the sockets the threads were using.
+  void StopLocked() {
+    RequestStop();
+    for (std::thread* thread :
+         {&recv_thread_, &beat_thread_, &status_thread_, &announce_thread_, &prune_thread_}) {
+      if (thread->joinable()) {
+        thread->join();
+      }
+    }
     beat_socket_.Close();
     status_socket_.Close();
     device_socket_.Close();
     announce_socket_.Close();
-    if (recv_thread_.joinable()) {
-      recv_thread_.join();
-    }
-    if (beat_thread_.joinable()) {
-      beat_thread_.join();
-    }
-    if (status_thread_.joinable()) {
-      status_thread_.join();
-    }
-    if (announce_thread_.joinable()) {
-      announce_thread_.join();
-    }
-    if (prune_thread_.joinable()) {
-      prune_thread_.join();
-    }
     {
       std::lock_guard<std::mutex> lock(capture_mutex_);
       if (capture_stream_.is_open()) {
@@ -889,6 +893,35 @@ struct Session::Impl {
     if (replay_stream_.is_open()) {
       replay_stream_.close();
     }
+    started_ = false;
+  }
+
+  // Tells every loop to end and wakes those that wait.
+  void RequestStop() {
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      running_ = false;
+    }
+    state_cv_.notify_all();
+  }
+
+  bool OnWorkerThread() const {
+    const auto self = std::this_thread::get_id();
+    return self == recv_thread_.get_id() || self == beat_thread_.get_id() ||
+           self == status_thread_.get_id() || self == announce_thread_.get_id() ||
+           self == prune_thread_.get_id();
+  }
+
+  // Waits until `deadline`, or less when Stop() is called. False means stop.
+  bool SleepUntil(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    return !state_cv_.wait_until(lock, deadline, [this]() { return !running_; });
+  }
+
+  template <class Duration>
+  bool SleepFor(Duration duration) {
+    return SleepUntil(std::chrono::steady_clock::now() +
+                      std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration));
   }
 
   void SetBeatCallback(BeatCallback cb) {
@@ -1209,7 +1242,7 @@ struct Session::Impl {
           return;
         }
         LogError("RecvLoop: no valid sockets, stopping", &config_);
-        running_ = false;
+        RequestStop();
         return;
       }
       timeval tv{};
@@ -1262,12 +1295,14 @@ struct Session::Impl {
       std::vector<uint8_t> packet;
       if (!ReadReplayPacket(&timestamp, &packet)) {
         LogError("Replay file exhausted, stopping", &config_);
-        running_ = false;
+        RequestStop();
         return;
       }
       if (last_timestamp != 0 && timestamp >= last_timestamp) {
         const uint64_t delta_us = timestamp - last_timestamp;
-        std::this_thread::sleep_for(std::chrono::microseconds(delta_us));
+        if (!SleepFor(std::chrono::microseconds(delta_us))) {
+          return;
+        }
       }
       last_timestamp = timestamp;
       ProcessPacket(packet.data(), packet.size(), {});
@@ -1396,8 +1431,7 @@ struct Session::Impl {
       BeatSnapshot snapshot = clock_.Snapshot(std::chrono::steady_clock::now());
       const auto next_time = snapshot.next_beat_time;
       lock.unlock();
-      std::this_thread::sleep_until(next_time);
-      if (!running_) {
+      if (!SleepUntil(next_time)) {
         return;
       }
       SendBeatInternal();
@@ -1411,8 +1445,9 @@ struct Session::Impl {
         SendStatusInternal();
       }
       MaybeRetryMasterRequest();
-      std::this_thread::sleep_for(
-          std::chrono::milliseconds(config_.status_interval_ms));
+      if (!SleepFor(std::chrono::milliseconds(config_.status_interval_ms))) {
+        return;
+      }
     }
   }
 
@@ -1441,16 +1476,16 @@ struct Session::Impl {
         }
       }
 
-      std::this_thread::sleep_for(
-          std::chrono::milliseconds(config_.announce_interval_ms));
+      if (!SleepFor(std::chrono::milliseconds(config_.announce_interval_ms))) {
+        return;
+      }
     }
   }
 
   // Remove devices that have not been seen within the timeout.
   void PruneLoop() {
     while (running_) {
-      std::this_thread::sleep_for(config_.device_prune_interval);
-      if (!running_) {
+      if (!SleepFor(config_.device_prune_interval)) {
         return;
       }
       RunPrune(std::chrono::steady_clock::now());
@@ -1944,6 +1979,10 @@ struct Session::Impl {
 
   Config config_;
   std::atomic<bool> running_{false};
+  // Start/Stop state: whether threads and sockets exist. running_ only says whether the loops
+  // should run; a replay that ends clears it while the threads still need joining.
+  std::mutex lifecycle_mutex_;
+  bool started_ = false;
   UdpSocket beat_socket_;
   UdpSocket status_socket_;
   UdpSocket device_socket_;

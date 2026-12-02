@@ -74,3 +74,69 @@ TEST(BeatClockTest, ABeatWithNoBarPositionStillSetsThePhase) {
   EXPECT_EQ(snapshot.beat, 6u);
   EXPECT_EQ(snapshot.beat_within_bar, 2);
 }
+
+namespace {
+
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+// Pausing keeps the beat reached, and resuming goes on from it: the paused time is not played.
+TEST(BeatClockTest, PauseKeepsTheBeatAndResumeGoesOnFromIt) {
+  prolink::test::BeatClockTester clock(4);
+  const auto t0 = std::chrono::steady_clock::now();
+  clock.SetTempo(120.0, t0);
+  clock.SetPlaying(true, t0);
+  clock.AlignToBeatNumber(1, 1, t0);
+  ASSERT_EQ(clock.Snapshot(t0 + seconds(10)).beat, 21u);
+  clock.SetPlaying(false, t0 + seconds(10));
+  EXPECT_EQ(clock.Snapshot(t0 + seconds(15)).beat, 21u);
+  clock.SetPlaying(true, t0 + seconds(20));
+  EXPECT_EQ(clock.Snapshot(t0 + seconds(20)).beat, 21u);
+  EXPECT_EQ(clock.Snapshot(t0 + seconds(20) + milliseconds(500)).beat, 22u);
+}
+
+// A tempo change keeps the beat count and the phase in the current beat. Before, all the time
+// since the anchor was divided by the new interval: slowing down moved the beat number back.
+TEST(BeatClockTest, ATempoChangeKeepsTheBeatCountAndPhase) {
+  prolink::test::BeatClockTester clock(4);
+  const auto t0 = std::chrono::steady_clock::now();
+  clock.SetTempo(120.0, t0);
+  clock.SetPlaying(true, t0);
+  clock.AlignToBeatNumber(1, 1, t0);
+  const auto t1 = t0 + seconds(60) + milliseconds(250);  // half way through beat 121
+  ASSERT_EQ(clock.Snapshot(t1).beat, 121u);
+  clock.SetTempo(60.0, t1);  // 1 s a beat: half a beat is now 500 ms
+  EXPECT_EQ(clock.Snapshot(t1).beat, 121u);
+  EXPECT_EQ(clock.Snapshot(t1 + milliseconds(490)).beat, 121u);
+  EXPECT_EQ(clock.Snapshot(t1 + milliseconds(510)).beat, 122u);
+}
+
+// A bar position from the master moves the bar, not the beat count: 10 s after the anchor, the
+// clock stays near beat 21.
+TEST(BeatClockTest, ABarPositionKeepsTheBeatsThatHavePassed) {
+  prolink::test::BeatClockTester clock(4);
+  const auto t0 = std::chrono::steady_clock::now();
+  clock.SetTempo(120.0, t0);
+  clock.SetPlaying(true, t0);
+  clock.AlignToBeatNumber(1, 1, t0);
+  clock.AlignToBeatWithinBar(2, t0 + seconds(10));
+  const auto snapshot = clock.Snapshot(t0 + seconds(10));
+  EXPECT_EQ(snapshot.beat, 21u);
+  EXPECT_EQ(snapshot.beat_within_bar, 2);
+  EXPECT_EQ(clock.Snapshot(t0 + seconds(10) + milliseconds(500)).beat_within_bar, 3);
+}
+
+// A beat grid need not start on a downbeat, so the bar position given with a beat number is kept.
+TEST(BeatClockTest, TheGivenBarPositionIsKept) {
+  prolink::test::BeatClockTester clock(4);
+  const auto t0 = std::chrono::steady_clock::now();
+  clock.SetTempo(120.0, t0);
+  clock.SetPlaying(true, t0);
+  clock.AlignToBeatNumber(10, 1, t0);
+  EXPECT_EQ(clock.Snapshot(t0).beat_within_bar, 1);
+  EXPECT_EQ(clock.Snapshot(t0 + milliseconds(500)).beat_within_bar, 2);
+  EXPECT_EQ(clock.Snapshot(t0 + milliseconds(1500)).beat_within_bar, 4);
+  EXPECT_EQ(clock.Snapshot(t0 + milliseconds(2000)).beat_within_bar, 1);
+}
+
+}  // namespace

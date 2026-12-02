@@ -374,44 +374,66 @@ struct BeatSnapshot {
   std::chrono::steady_clock::time_point next_beat_time;
 };
 
-// Beat clock used for scheduling outgoing beat packets.
+// Beat clock used for scheduling outgoing beat packets. Beat `anchor_beat_` starts at
+// `anchor_time_`; while playing, one beat passes each beat interval. The bar position is kept
+// apart from the beat number, because a beat grid need not start on a downbeat.
 class BeatClock {
  public:
+  using TimePoint = std::chrono::steady_clock::time_point;
+
   explicit BeatClock(int beats_per_bar)
-      : beats_per_bar_(beats_per_bar),
-        anchor_time_(std::chrono::steady_clock::now()) {}
+      : beats_per_bar_(beats_per_bar), anchor_time_(std::chrono::steady_clock::now()) {}
 
-  void SetTempo(double bpm) {
-    tempo_bpm_ = bpm > 0.0 ? bpm : 120.0;
-  }
+  void SetTempo(double bpm) { SetTempo(bpm, std::chrono::steady_clock::now()); }
+  void SetPlaying(bool playing) { SetPlaying(playing, std::chrono::steady_clock::now()); }
 
-  void SetPlaying(bool playing) { playing_ = playing; }
-
-  void AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar,
-                         std::chrono::steady_clock::time_point when) {
-    anchor_time_ = when;
-    anchor_beat_ = beat == 0 ? 1 : beat;
-    anchor_beat_within_bar_ = beat_within_bar == 0 ? 1 : beat_within_bar;
-  }
-
-  void AlignToBeatWithinBar(uint8_t beat_within_bar,
-                            std::chrono::steady_clock::time_point when) {
-    if (beats_per_bar_ <= 0) {
+  // Changes the tempo at `now`. The beat count and the phase in the current beat stay.
+  void SetTempo(double bpm, TimePoint now) {
+    const double tempo = bpm > 0.0 ? bpm : 120.0;  // NaN too
+    if (tempo == tempo_bpm_) {
       return;
     }
-    uint8_t current = BeatWithinBar(anchor_beat_);
-    int diff = static_cast<int>(beat_within_bar) - static_cast<int>(current);
-    if (diff < 0) {
-      diff += beats_per_bar_;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(now - anchor_time_).count();
+    if (playing_ && elapsed_ms > 0) {
+      const double beats = elapsed_ms / (60000.0 / tempo_bpm_);
+      const double whole = std::floor(beats);
+      anchor_beat_ += static_cast<uint32_t>(whole);
+      anchor_time_ = now - ToClock((beats - whole) * 60000.0 / tempo);
     }
-    anchor_beat_ += static_cast<uint32_t>(diff);
-    anchor_beat_within_bar_ = beat_within_bar == 0 ? 1 : beat_within_bar;
+    tempo_bpm_ = tempo;
+  }
+
+  // Starts or stops the clock at `now`. Stopping keeps the beat reached; starting goes on from
+  // it, so the stopped time is not counted as played.
+  void SetPlaying(bool playing, TimePoint now) {
+    if (playing == playing_) {
+      return;
+    }
+    if (!playing) {
+      anchor_beat_ = Snapshot(now).beat;
+    }
+    anchor_time_ = now;
+    playing_ = playing;
+  }
+
+  // Beat `beat` starts at `when`. A bar position of 1 to beats_per_bar is kept; 0 (unknown) keeps
+  // the current bar.
+  void AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar, TimePoint when) {
     anchor_time_ = when;
+    anchor_beat_ = beat == 0 ? 1 : beat;
+    SetBarPosition(anchor_beat_, beat_within_bar);
+  }
+
+  // A beat with bar position `beat_within_bar` starts at `when`. The beat count goes on from the
+  // beat nearest to `when`; only the bar moves.
+  void AlignToBeatWithinBar(uint8_t beat_within_bar, TimePoint when) {
+    AlignToBeat(when);
+    SetBarPosition(anchor_beat_, beat_within_bar);
   }
 
   // A beat starts at `when`, but its bar position is unknown: count on from the beat nearest to
   // `when`, so the phase follows the sender and the bar count keeps going.
-  void AlignToBeat(std::chrono::steady_clock::time_point when) {
+  void AlignToBeat(TimePoint when) {
     const double interval_ms = 60000.0 / tempo_bpm_;
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(when - anchor_time_).count();
@@ -421,21 +443,18 @@ class BeatClock {
     anchor_time_ = when;
   }
 
-  BeatSnapshot Snapshot(std::chrono::steady_clock::time_point now) const {
+  BeatSnapshot Snapshot(TimePoint now) const {
     BeatSnapshot snapshot;
     snapshot.tempo_bpm = tempo_bpm_;
     snapshot.beat_interval_ms = 60000.0 / snapshot.tempo_bpm;
     snapshot.bar_interval_ms = snapshot.beat_interval_ms * beats_per_bar_;
+    const auto beat_duration = ToClock(snapshot.beat_interval_ms);
 
     if (!playing_) {
       snapshot.beat = anchor_beat_;
       snapshot.beat_within_bar = BeatWithinBar(anchor_beat_);
       snapshot.beat_time = now;
-      const auto beat_duration =
-          std::chrono::duration<double, std::milli>(snapshot.beat_interval_ms);
-      const auto beat_duration_clock =
-          std::chrono::duration_cast<std::chrono::steady_clock::duration>(beat_duration);
-      snapshot.next_beat_time = now + beat_duration_clock;
+      snapshot.next_beat_time = now + beat_duration;
       return snapshot;
     }
 
@@ -446,29 +465,40 @@ class BeatClock {
         beat_offset < 0 ? 0 : static_cast<uint32_t>(std::floor(beat_offset));
     snapshot.beat = anchor_beat_ + beat_delta;
     snapshot.beat_within_bar = BeatWithinBar(snapshot.beat);
-    const auto beat_duration =
-        std::chrono::duration<double, std::milli>(snapshot.beat_interval_ms);
-    const auto beat_duration_clock =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(beat_duration);
-    snapshot.beat_time = anchor_time_ + beat_duration_clock * beat_delta;
-    snapshot.next_beat_time = snapshot.beat_time + beat_duration_clock;
+    snapshot.beat_time = anchor_time_ + beat_duration * beat_delta;
+    snapshot.next_beat_time = snapshot.beat_time + beat_duration;
     return snapshot;
   }
 
  private:
+  static std::chrono::steady_clock::duration ToClock(double ms) {
+    return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double, std::milli>(ms));
+  }
+
+  // Beat `beat` has bar position `beat_within_bar`; out of range keeps the bar as it is.
+  void SetBarPosition(uint32_t beat, uint8_t beat_within_bar) {
+    if (beats_per_bar_ <= 0 || beat_within_bar == 0 || beat_within_bar > beats_per_bar_) {
+      return;
+    }
+    const int64_t offset = (static_cast<int64_t>(beat_within_bar) - 1) -
+                           (static_cast<int64_t>(beat) - 1) % beats_per_bar_;
+    bar_offset_ = static_cast<uint32_t>((offset % beats_per_bar_ + beats_per_bar_) % beats_per_bar_);
+  }
+
   uint8_t BeatWithinBar(uint32_t beat) const {
     if (beats_per_bar_ <= 0) {
       return 1;
     }
-    return static_cast<uint8_t>(((beat - 1) % beats_per_bar_) + 1);
+    return static_cast<uint8_t>(((beat - 1 + bar_offset_) % beats_per_bar_) + 1);
   }
 
   int beats_per_bar_ = 4;
   double tempo_bpm_ = 120.0;
   bool playing_ = false;
-  std::chrono::steady_clock::time_point anchor_time_;
+  TimePoint anchor_time_;
   uint32_t anchor_beat_ = 1;
-  uint8_t anchor_beat_within_bar_ = 1;
+  uint32_t bar_offset_ = 0;  // bar position of beat b: ((b - 1 + bar_offset_) % beats_per_bar) + 1
 };
 
 // Parse a beat packet (0x60 bytes) into BeatInfo.
@@ -1596,11 +1626,14 @@ struct Session::Impl {
   void BeatLoop() {
     while (running_) {
       std::unique_lock<std::mutex> lock(state_mutex_);
-      state_cv_.wait_for(lock, std::chrono::milliseconds(100), [this]() {
+      const bool sending = state_cv_.wait_for(lock, std::chrono::milliseconds(100), [this]() {
         return !running_ || (config_.send_beats && state_.playing);
       });
       if (!running_) {
         return;
+      }
+      if (!sending) {
+        continue;  // paused: do not sleep a beat, or the first beat after play comes late
       }
       BeatSnapshot snapshot = clock_.Snapshot(std::chrono::steady_clock::now());
       const auto next_time = snapshot.next_beat_time;
@@ -2288,6 +2321,14 @@ BeatClockTester::~BeatClockTester() = default;
 void BeatClockTester::SetTempo(double bpm) { impl_->clock.SetTempo(bpm); }
 
 void BeatClockTester::SetPlaying(bool playing) { impl_->clock.SetPlaying(playing); }
+
+void BeatClockTester::SetTempo(double bpm, std::chrono::steady_clock::time_point now) {
+  impl_->clock.SetTempo(bpm, now);
+}
+
+void BeatClockTester::SetPlaying(bool playing, std::chrono::steady_clock::time_point now) {
+  impl_->clock.SetPlaying(playing, now);
+}
 
 void BeatClockTester::AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar,
                                         std::chrono::steady_clock::time_point when) {

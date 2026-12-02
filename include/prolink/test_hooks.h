@@ -107,6 +107,8 @@ void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                         const std::string& from_ip, uint16_t port);
 // Whether the session currently reports itself as tempo master.
 bool IsLocalMaster(Session& session);
+// The status packet the session would send now (it sends nothing).
+std::vector<uint8_t> SessionStatusPacket(Session& session);
 
 }  // namespace test
 #endif

@@ -280,8 +280,6 @@ This port is a work in progress and does not implement all aspects of the prolin
   metadata and artwork from a player's dbserver (`remotedb.h`)
 - **Not implemented**: on-air state, precise position, mixer status, beat grids, cue lists,
   waveforms, rekordbox phrases, NFS access
-- **Known wrong**: the status packet the library sends as a virtual player (some fixed bytes sit
-  3 bytes late). It only matters when the session sends status.
 
 ---
 

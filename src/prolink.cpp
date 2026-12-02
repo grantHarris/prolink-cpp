@@ -88,6 +88,9 @@ constexpr size_t kOffsetStatusPayloadPlayState = 0x5c;
 constexpr size_t kOffsetStatusPayloadFlagByte = 0x6a;
 constexpr size_t kOffsetStatusPayloadPlayState2 = 0x6c;
 constexpr size_t kOffsetStatusPayloadPitch = 0x6e;
+constexpr size_t kOffsetStatusPayloadPitch2 = 0x7a;  // packet 0x99
+constexpr size_t kOffsetStatusPayloadPitch3 = 0xa2;  // packet 0xc1
+constexpr size_t kOffsetStatusPayloadPitch4 = 0xa6;  // packet 0xc5
 constexpr size_t kOffsetStatusPayloadBpm = 0x73;
 constexpr size_t kOffsetStatusPayloadPlayState3 = 0x7e;
 constexpr size_t kOffsetStatusPayloadMasterFlag = 0x7f;
@@ -545,24 +548,64 @@ const std::vector<uint8_t>& StatusPayloadTemplate() {
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x04,
-      0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x31, 0x2e, 0x34, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0xff, 0x00, 0x00, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-      0x7f, 0xff, 0xff, 0xff, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
-      0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x01, 0x00, 0x00,
-      0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01,
+      0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+      0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x34,
+      0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+      0x00, 0x00, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff,
+      0xff, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x01, 0x00, 0x00, 0x12, 0x34, 0x56,
+      0x78, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x07, 0x61, 0x00, 0x00, 0x06, 0x2f};
+      0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x07, 0x61, 0x00, 0x00, 0x06,
+      0x2f};
+  return payload;
+}
+
+// The fields of one CDJ status packet. The session and the test builder fill packets through
+// FillStatusPayload, so tests parse what the session sends.
+struct StatusFields {
+  uint8_t device_number = 0;
+  bool playing = false;
+  bool master = false;
+  bool synced = false;
+  uint8_t master_handoff_to = 0xff;
+  uint32_t pitch = kNeutralPitch;
+  uint32_t bpm_x100 = 0;
+  uint32_t beat = 0;
+  uint8_t beat_within_bar = 0;
+  uint32_t packet_counter = 0;
+};
+
+std::vector<uint8_t> FillStatusPayload(const StatusFields& f) {
+  std::vector<uint8_t> payload = StatusPayloadTemplate();
+  assert(payload.size() >= kOffsetStatusPayloadPacketCounter + 4);
+  payload[kOffsetStatusPayloadDeviceNumber] = f.device_number;
+  payload[kOffsetStatusPayloadDeviceNumber2] = f.device_number;
+  payload[kOffsetStatusPayloadPlayingFlag] = f.playing ? 1 : 0;
+  payload[kOffsetStatusPayloadDeviceNumber3] = f.device_number;
+  payload[kOffsetStatusPayloadPlayState] = f.playing ? 3 : 5;
+  payload[kOffsetStatusPayloadFlagByte] = static_cast<uint8_t>(
+      0x84 + (f.playing ? kStatusFlagPlaying : 0) + (f.master ? kStatusFlagMaster : 0) +
+      (f.synced ? kStatusFlagSynced : 0));
+  payload[kOffsetStatusPayloadPlayState2] = f.playing ? 0x7a : 0x7e;
+  payload[kOffsetStatusPayloadPlayState3] = f.playing ? 9 : 1;
+  payload[kOffsetStatusPayloadMasterFlag] = f.master ? 1 : 0;
+  payload[kOffsetStatusPayloadMasterHandoff] = f.master_handoff_to;
+  // A CDJ reports its pitch in four fields; all carry the same value.
+  WriteBe24(payload, kOffsetStatusPayloadPitch, f.pitch);
+  WriteBe24(payload, kOffsetStatusPayloadPitch2, f.pitch);
+  WriteBe24(payload, kOffsetStatusPayloadPitch3, f.pitch);
+  WriteBe24(payload, kOffsetStatusPayloadPitch4, f.pitch);
+  WriteBe16(payload, kOffsetStatusPayloadBpm, f.bpm_x100);
+  WriteBe32(payload, kOffsetStatusPayloadBeatNumber, f.beat);
+  payload[kOffsetStatusPayloadBeatWithinBar] = f.beat_within_bar;
+  WriteBe32(payload, kOffsetStatusPayloadPacketCounter, f.packet_counter);
   return payload;
 }
 
@@ -765,6 +808,7 @@ struct Session::Impl {
   friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                                        const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
+  friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
 #endif
 
   explicit Impl(Config config)
@@ -1627,11 +1671,8 @@ struct Session::Impl {
     RecordSendResult("beat", result, packet.size());
   }
 
-  // Build and broadcast a CDJ status packet.
-  void SendStatusInternal() {
-    if (!config_.send_status) {
-      return;
-    }
+  // The status packet for the current state. Counts one packet.
+  std::vector<uint8_t> BuildStatusPacketInternal() {
     State snapshot_state;
     BeatSnapshot beat_snapshot;
     uint32_t packet_counter = 0;
@@ -1644,32 +1685,26 @@ struct Session::Impl {
       handoff_to_device = handoff_to_device_;
     }
 
-    std::vector<uint8_t> payload = StatusPayloadTemplate();
-    assert(payload.size() >= kOffsetStatusPayloadPacketCounter + 4);
-    payload[kOffsetStatusPayloadDeviceNumber] = config_.device_number;
-    payload[kOffsetStatusPayloadDeviceNumber2] = config_.device_number;
-    payload[kOffsetStatusPayloadPlayingFlag] = snapshot_state.playing ? 1 : 0;
-    payload[kOffsetStatusPayloadDeviceNumber3] = config_.device_number;
-    payload[kOffsetStatusPayloadPlayState] = snapshot_state.playing ? 3 : 5;
-    payload[kOffsetStatusPayloadFlagByte] = static_cast<uint8_t>(0x84 +
-        (snapshot_state.playing ? 0x40 : 0) +
-        (snapshot_state.master ? 0x20 : 0) +
-        (snapshot_state.synced ? 0x10 : 0));
-    payload[kOffsetStatusPayloadPlayState2] = snapshot_state.playing ? 0x7a : 0x7e;
-    payload[kOffsetStatusPayloadPlayState3] = snapshot_state.playing ? 9 : 1;
-    payload[kOffsetStatusPayloadMasterFlag] = snapshot_state.master ? 1 : 0;
-    payload[kOffsetStatusPayloadMasterHandoff] =
-        snapshot_state.master ? handoff_to_device : 0xff;
+    StatusFields fields;
+    fields.device_number = config_.device_number;
+    fields.playing = snapshot_state.playing;
+    fields.master = snapshot_state.master;
+    fields.synced = snapshot_state.synced;
+    fields.master_handoff_to = snapshot_state.master ? handoff_to_device : 0xff;
+    fields.pitch = snapshot_state.pitch;
+    fields.bpm_x100 = static_cast<uint32_t>(std::lround(snapshot_state.tempo_bpm * 100));
+    fields.beat = beat_snapshot.beat;
+    fields.beat_within_bar = beat_snapshot.beat_within_bar;
+    fields.packet_counter = packet_counter;
+    return BuildPacket(PacketType::kCdjStatus, config_.device_name, FillStatusPayload(fields));
+  }
 
-    WriteBe24(payload, kOffsetStatusPayloadPitch, snapshot_state.pitch);
-    WriteBe16(payload, kOffsetStatusPayloadBpm,
-              static_cast<uint32_t>(std::lround(snapshot_state.tempo_bpm * 100)));
-    WriteBe32(payload, kOffsetStatusPayloadBeatNumber, beat_snapshot.beat);
-    payload[kOffsetStatusPayloadBeatWithinBar] = beat_snapshot.beat_within_bar;
-    WriteBe32(payload, kOffsetStatusPayloadPacketCounter, packet_counter);
-
-    const auto packet =
-        BuildPacket(PacketType::kCdjStatus, config_.device_name, payload);
+  // Build and broadcast a CDJ status packet.
+  void SendStatusInternal() {
+    if (!config_.send_status) {
+      return;
+    }
+    const auto packet = BuildStatusPacketInternal();
     const auto addr = MakeSockaddr(config_.broadcast_address, kStatusPort);
     const ssize_t result = status_socket_.SendTo(packet, addr);
     RecordSendResult("status", result, packet.size());
@@ -2235,26 +2270,17 @@ std::vector<uint8_t> BuildStatusPacket(uint8_t device_number,
                                        bool is_synced,
                                        bool is_playing,
                                        uint8_t master_handoff_to) {
-  std::vector<uint8_t> payload = StatusPayloadTemplate();
-  assert(payload.size() >= kOffsetStatusPayloadPacketCounter + 4);
-  payload[kOffsetStatusPayloadDeviceNumber] = device_number;
-  uint8_t flags = 0;
-  if (is_master) {
-    flags |= kStatusFlagMaster;
-  }
-  if (is_synced) {
-    flags |= kStatusFlagSynced;
-  }
-  if (is_playing) {
-    flags |= kStatusFlagPlaying;
-  }
-  payload[kOffsetStatusPayloadFlagByte] = flags;
-  payload[kOffsetStatusPayloadMasterHandoff] = master_handoff_to;
-  WriteBe24(payload, kOffsetStatusPayloadPitch, pitch);
-  WriteBe16(payload, kOffsetStatusPayloadBpm, bpm);
-  WriteBe32(payload, kOffsetStatusPayloadBeatNumber, beat_number);
-  payload[kOffsetStatusPayloadBeatWithinBar] = beat_within_bar;
-  return BuildPacket(PacketType::kCdjStatus, device_name, payload);
+  StatusFields fields;
+  fields.device_number = device_number;
+  fields.playing = is_playing;
+  fields.master = is_master;
+  fields.synced = is_synced;
+  fields.master_handoff_to = master_handoff_to;
+  fields.pitch = pitch;
+  fields.bpm_x100 = bpm;
+  fields.beat = beat_number;
+  fields.beat_within_bar = beat_within_bar;
+  return BuildPacket(PacketType::kCdjStatus, device_name, FillStatusPayload(fields));
 }
 
 std::vector<uint8_t> BuildKeepAlivePacket(uint8_t device_number,
@@ -2369,6 +2395,10 @@ void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
 bool IsLocalMaster(Session& session) {
   std::lock_guard<std::mutex> lock(session.impl_->state_mutex_);
   return session.impl_->state_.master;
+}
+
+std::vector<uint8_t> SessionStatusPacket(Session& session) {
+  return session.impl_->BuildStatusPacketInternal();
 }
 
 }  // namespace test

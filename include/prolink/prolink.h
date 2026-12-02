@@ -32,6 +32,7 @@ void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std:
 void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                         const std::string& from_ip, uint16_t port);
 bool IsLocalMaster(Session& session);
+std::vector<uint8_t> SessionStatusPacket(Session& session);
 }  // namespace test
 #endif
 
@@ -348,6 +349,7 @@ class Session {
   friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                                        const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
+  friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
 #endif
 };
 

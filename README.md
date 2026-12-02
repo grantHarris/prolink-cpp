@@ -2,7 +2,7 @@
 
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B17)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/yourusername/prolink-cpp)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)
 
 A modern (C++17 as my application limits me to 17 or older) library for interacting with Pioneer DJ equipment using the **Pro DJ Link** protocol. Monitor beats, sync to tempo masters, and control CDJs.
 
@@ -276,7 +276,12 @@ This port is a work in progress and does not implement all aspects of the prolin
 - **Currently**: Linux and macOS only (POSIX sockets)
 
 ### Protocol Coverage
-- **Not implemented**: Database queries, waveforms, artwork, NFS access
+- **Implemented**: beats, player status, keep-alives, sync control, master handoff, and track
+  metadata and artwork from a player's dbserver (`remotedb.h`)
+- **Not implemented**: on-air state, precise position, mixer status, beat grids, cue lists,
+  waveforms, rekordbox phrases, NFS access
+- **Known wrong**: the status packet the library sends as a virtual player (some fixed bytes sit
+  3 bytes late). It only matters when the session sends status.
 
 ---
 
@@ -318,8 +323,7 @@ This library has been tested with:
 
 ## Community & Support
 
-- **Issues:** [GitHub Issues](https://github.com/yourusername/prolink-cpp/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/yourusername/prolink-cpp/discussions)
+- **Issues:** [GitHub Issues](https://github.com/grantHarris/prolink-cpp/issues)
 
 ---
 
@@ -340,6 +344,9 @@ James Elliott ([@brunchboy](https://github.com/brunchboy)) and the Deep Symmetry
 - [Documentation](https://deepsymmetry.org/beatlink/)
 
 ### [prolink-connect](https://github.com/EvanPurkhiser/prolink-connect) by Evan Purkhiser
+
+Parts of this library were ported from prolink-connect; its MIT notice is in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 - [GitHub Repository](https://github.com/EvanPurkhiser/prolink-connect)
 - [NPM Package](https://www.npmjs.com/package/prolink-connect)

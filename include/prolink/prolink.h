@@ -32,6 +32,9 @@ void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std:
 void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                         const std::string& from_ip, uint16_t port);
 bool IsLocalMaster(Session& session);
+std::vector<uint8_t> SessionStatusPacket(Session& session);
+std::vector<uint8_t> SessionKeepAlivePacket(Session& session);
+uint32_t LocalBeatNumber(Session& session);
 }  // namespace test
 #endif
 
@@ -75,7 +78,7 @@ enum class SyncCommand : uint8_t {
 struct DeviceInfo {
   /// Player/device number reported in keep-alive.
   uint8_t device_number = 0;
-  /// Device type byte reported in keep-alive (raw value).
+  /// Device type: keep-alive byte 0x34 (0x01 CDJ, 0x03 mixer, 0x04 rekordbox; raw value).
   uint8_t device_type = 0;
   /// Device name field (trimmed ASCII).
   std::string device_name;
@@ -203,9 +206,10 @@ struct Config {
   /// Beats per bar for local beat clock.
   int beats_per_bar = 4;
 
-  /// Base tempo for the local beat clock (BPM).
+  /// Base tempo for the local beat clock (BPM). Limited to 1-655.35 (what the packets hold); a
+  /// value that is not a positive number gives 120.
   double tempo_bpm = 120.0;
-  /// Pitch adjustment in percent (-100..+100).
+  /// Pitch adjustment in percent (-100..+100; a value outside is clamped).
   double pitch_percent = 0.0;
   /// Whether local playback is currently active.
   bool playing = false;
@@ -223,7 +227,8 @@ struct Config {
   /// If true, align local clock to the current tempo master.
   bool follow_master = false;
 
-  /// Optional log callback (defaults to stderr).
+  /// Optional log callback (defaults to stderr). It runs on the session's threads too. An
+  /// exception from it is caught and counted in SessionMetrics::callback_exceptions.
   LogCallback log_callback;
 
   /// Optional packet capture file (binary).
@@ -277,7 +282,8 @@ class Session {
   Session& operator=(const Session&) = delete;
 
   /// Open sockets and start background threads. Starting a session that stopped by itself (for
-  /// example when a replay file ends) starts it again.
+  /// example when a replay file ends) starts it again. Start() from a callback returns false: call
+  /// it from another thread. GetLastError() gives the reason for a false return.
   bool Start();
   /// Stop background threads and close sockets. Returns promptly. From inside a callback it only
   /// ends the loops; the owner's Stop() or the destructor finishes the job. Never destroy a
@@ -290,12 +296,16 @@ class Session {
   void SetStatusCallback(StatusCallback cb);
   /// Set callback invoked when a device keep-alive is observed/updated.
   void SetDeviceCallback(DeviceCallback cb);
-  /// Set callback invoked on device lifecycle events (seen/updated/expired).
+  /// Set callback invoked on device lifecycle events (seen/updated/expired). Seen and updated
+  /// events come from the receive thread, expired events from the prune thread. Device events
+  /// come one at a time and in order, so a device callback must not wait for another thread that
+  /// gives this session packets.
   void SetDeviceEventCallback(DeviceEventCallback cb);
 
-  /// Update local tempo (BPM) for beat/status sending.
+  /// Update local tempo (BPM) for beat/status sending. Limited to 1-655.35; a value that is not
+  /// a positive number is ignored. The beat count and phase stay.
   void SetTempo(double bpm);
-  /// Update local pitch percent for beat/status sending.
+  /// Update local pitch percent for beat/status sending (clamped to -100..+100).
   void SetPitchPercent(double percent);
   /// Toggle local playback state.
   void SetPlaying(bool playing);
@@ -348,6 +358,9 @@ class Session {
   friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                                        const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
+  friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
+  friend std::vector<uint8_t> test::SessionKeepAlivePacket(Session& session);
+  friend uint32_t test::LocalBeatNumber(Session& session);
 #endif
 };
 

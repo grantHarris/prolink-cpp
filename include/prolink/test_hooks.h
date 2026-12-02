@@ -33,6 +33,9 @@ class BeatClockTester {
 
   void SetTempo(double bpm);
   void SetPlaying(bool playing);
+  // The same, at a given time.
+  void SetTempo(double bpm, std::chrono::steady_clock::time_point now);
+  void SetPlaying(bool playing, std::chrono::steady_clock::time_point now);
   void AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar,
                          std::chrono::steady_clock::time_point when);
   void AlignToBeatWithinBar(uint8_t beat_within_bar,
@@ -107,6 +110,14 @@ void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                         const std::string& from_ip, uint16_t port);
 // Whether the session currently reports itself as tempo master.
 bool IsLocalMaster(Session& session);
+// The status packet the session would send now (it sends nothing).
+std::vector<uint8_t> SessionStatusPacket(Session& session);
+
+// The keep-alive packet the session would send now (it sends nothing).
+std::vector<uint8_t> SessionKeepAlivePacket(Session& session);
+
+// The session's local beat clock: the beat number now.
+uint32_t LocalBeatNumber(Session& session);
 
 }  // namespace test
 #endif

@@ -77,8 +77,10 @@ if(PROLINK_BUILD_TESTS)
       tests/test_device_tracking.cpp
       tests/test_thread_safety.cpp
       tests/test_remotedb_wire.cpp
+      tests/test_remotedb_query.cpp
       tests/test_listen_safety.cpp
       tests/test_lifecycle.cpp
+      tests/test_master.cpp
     )
     target_compile_definitions(prolink_cpp PRIVATE PROLINK_TESTING)
     target_compile_definitions(prolink_tests PRIVATE PROLINK_TESTING)

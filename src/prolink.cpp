@@ -17,8 +17,9 @@
 #include <unordered_map>
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -54,7 +55,8 @@ constexpr size_t kOffsetStatusBeatWithinBar = 0xa6;
 constexpr size_t kOffsetStatusMasterHandoff = 0x9f;
 
 constexpr size_t kOffsetKeepAliveDeviceNumber = 0x24;
-constexpr size_t kOffsetKeepAliveDeviceType = 0x25;
+constexpr size_t kOffsetKeepAliveLength = 0x22;
+constexpr size_t kOffsetKeepAliveDeviceType = 0x34;
 constexpr size_t kOffsetKeepAliveMac = 0x26;
 constexpr size_t kOffsetKeepAliveIp = 0x2c;
 
@@ -88,6 +90,9 @@ constexpr size_t kOffsetStatusPayloadPlayState = 0x5c;
 constexpr size_t kOffsetStatusPayloadFlagByte = 0x6a;
 constexpr size_t kOffsetStatusPayloadPlayState2 = 0x6c;
 constexpr size_t kOffsetStatusPayloadPitch = 0x6e;
+constexpr size_t kOffsetStatusPayloadPitch2 = 0x7a;  // packet 0x99
+constexpr size_t kOffsetStatusPayloadPitch3 = 0xa2;  // packet 0xc1
+constexpr size_t kOffsetStatusPayloadPitch4 = 0xa6;  // packet 0xc5
 constexpr size_t kOffsetStatusPayloadBpm = 0x73;
 constexpr size_t kOffsetStatusPayloadPlayState3 = 0x7e;
 constexpr size_t kOffsetStatusPayloadMasterFlag = 0x7f;
@@ -109,9 +114,11 @@ constexpr size_t kStatusMinimumSize = 0xc8;
 constexpr uint16_t kMaxUint16 = 0xffff;
 constexpr uint32_t kMaxUint32 = 0xffffffff;
 constexpr size_t kKeepAlivePacketSize = 0x36;
+// The longest wait between two replayed packets (60 s).
+constexpr uint64_t kMaxReplayGapUs = 60'000'000;
 
 // Forward declarations
-void LogError(const std::string& message, const Config* config);
+bool LogError(const std::string& message, const Config* config);
 
 // Read big-endian integers from packet bytes.
 uint16_t ReadBe16(const uint8_t* data, size_t offset) {
@@ -203,41 +210,67 @@ std::vector<uint8_t> BuildPacket(PacketType type,
   return packet;
 }
 
-// Build a keep-alive/announce packet for port 50000 broadcast.
-std::vector<uint8_t> BuildAnnouncePacket(const Config& config) {
+// Build a keep-alive packet for port 50000, in the CDJ-3000-compatible layout:
+//   0x20 01 02, 0x22 length 0x0036, 0x24 device number, 0x25 01, 0x26 MAC, 0x2c IP,
+//   0x30 devices seen (this one included), 0x34 device type, 0x35 0x64.
+// 0x25 is 02 only on the first device on the network. A wrong 0x35 can make a CDJ-3000 set to
+// player 5 or 6 drop off the network.
+std::vector<uint8_t> BuildKeepAlive(uint8_t device_number, uint8_t device_type,
+                                    const std::string& device_name,
+                                    const std::array<uint8_t, 6>& mac_address,
+                                    const std::string& ip_address, uint8_t devices_seen) {
   std::array<uint8_t, 4> ip_bytes{};
-  if (!config.device_ip.empty()) {
+  if (!ip_address.empty()) {
     in_addr addr{};
-    if (inet_pton(AF_INET, config.device_ip.c_str(), &addr) == 1) {
+    if (inet_pton(AF_INET, ip_address.c_str(), &addr) == 1) {
       std::memcpy(ip_bytes.data(), &addr, ip_bytes.size());
     }
   }
 
   std::array<uint8_t, kDeviceNameLength> name_bytes{};
-  const size_t copy_len = std::min(config.device_name.size(), name_bytes.size());
-  std::memcpy(name_bytes.data(), config.device_name.data(), copy_len);
+  const size_t copy_len = std::min(device_name.size(), name_bytes.size());
+  std::memcpy(name_bytes.data(), device_name.data(), copy_len);
 
   std::vector<uint8_t> packet;
-  packet.reserve(0x36);
+  packet.reserve(kKeepAlivePacketSize);
   packet.insert(packet.end(), kProlinkHeader, kProlinkHeader + kHeaderSize);
-  packet.push_back(0x06);
+  packet.push_back(static_cast<uint8_t>(PacketType::kDeviceKeepAlive));
   packet.push_back(0x00);
   packet.insert(packet.end(), name_bytes.begin(), name_bytes.end());
   packet.push_back(0x01);
   packet.push_back(0x02);
   packet.push_back(0x00);
-  packet.push_back(0x36);
-  packet.push_back(config.device_number);
-  packet.push_back(config.device_type);
-  packet.insert(packet.end(), config.mac_address.begin(), config.mac_address.end());
-  packet.insert(packet.end(), ip_bytes.begin(), ip_bytes.end());
+  packet.push_back(static_cast<uint8_t>(kKeepAlivePacketSize));
+  packet.push_back(device_number);
   packet.push_back(0x01);
+  packet.insert(packet.end(), mac_address.begin(), mac_address.end());
+  packet.insert(packet.end(), ip_bytes.begin(), ip_bytes.end());
+  packet.push_back(devices_seen);
   packet.push_back(0x00);
   packet.push_back(0x00);
   packet.push_back(0x00);
-  packet.push_back(config.device_type);
-  packet.push_back(0x00);
+  packet.push_back(device_type);
+  packet.push_back(0x64);
   return packet;
+}
+
+// The IPv4 addresses of this host's interfaces (loopback included).
+std::vector<std::string> LocalIpv4Addresses() {
+  std::vector<std::string> addresses;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0) {
+    return addresses;
+  }
+  for (const ifaddrs* entry = list; entry != nullptr; entry = entry->ifa_next) {
+    if (entry->ifa_addr == nullptr || entry->ifa_addr->sa_family != AF_INET) continue;
+    char buffer[INET_ADDRSTRLEN] = {0};
+    const auto* addr = reinterpret_cast<const sockaddr_in*>(entry->ifa_addr);
+    if (inet_ntop(AF_INET, &addr->sin_addr, buffer, sizeof(buffer)) != nullptr) {
+      addresses.emplace_back(buffer);
+    }
+  }
+  freeifaddrs(list);
+  return addresses;
 }
 
 // Convert a string address and port into a sockaddr_in.
@@ -341,44 +374,66 @@ struct BeatSnapshot {
   std::chrono::steady_clock::time_point next_beat_time;
 };
 
-// Beat clock used for scheduling outgoing beat packets.
+// Beat clock used for scheduling outgoing beat packets. Beat `anchor_beat_` starts at
+// `anchor_time_`; while playing, one beat passes each beat interval. The bar position is kept
+// apart from the beat number, because a beat grid need not start on a downbeat.
 class BeatClock {
  public:
+  using TimePoint = std::chrono::steady_clock::time_point;
+
   explicit BeatClock(int beats_per_bar)
-      : beats_per_bar_(beats_per_bar),
-        anchor_time_(std::chrono::steady_clock::now()) {}
+      : beats_per_bar_(beats_per_bar), anchor_time_(std::chrono::steady_clock::now()) {}
 
-  void SetTempo(double bpm) {
-    tempo_bpm_ = bpm > 0.0 ? bpm : 120.0;
-  }
+  void SetTempo(double bpm) { SetTempo(bpm, std::chrono::steady_clock::now()); }
+  void SetPlaying(bool playing) { SetPlaying(playing, std::chrono::steady_clock::now()); }
 
-  void SetPlaying(bool playing) { playing_ = playing; }
-
-  void AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar,
-                         std::chrono::steady_clock::time_point when) {
-    anchor_time_ = when;
-    anchor_beat_ = beat == 0 ? 1 : beat;
-    anchor_beat_within_bar_ = beat_within_bar == 0 ? 1 : beat_within_bar;
-  }
-
-  void AlignToBeatWithinBar(uint8_t beat_within_bar,
-                            std::chrono::steady_clock::time_point when) {
-    if (beats_per_bar_ <= 0) {
+  // Changes the tempo at `now`. The beat count and the phase in the current beat stay.
+  void SetTempo(double bpm, TimePoint now) {
+    const double tempo = bpm > 0.0 ? bpm : 120.0;  // NaN too
+    if (tempo == tempo_bpm_) {
       return;
     }
-    uint8_t current = BeatWithinBar(anchor_beat_);
-    int diff = static_cast<int>(beat_within_bar) - static_cast<int>(current);
-    if (diff < 0) {
-      diff += beats_per_bar_;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(now - anchor_time_).count();
+    if (playing_ && elapsed_ms > 0) {
+      const double beats = elapsed_ms / (60000.0 / tempo_bpm_);
+      const double whole = std::floor(beats);
+      anchor_beat_ += static_cast<uint32_t>(whole);
+      anchor_time_ = now - ToClock((beats - whole) * 60000.0 / tempo);
     }
-    anchor_beat_ += static_cast<uint32_t>(diff);
-    anchor_beat_within_bar_ = beat_within_bar == 0 ? 1 : beat_within_bar;
+    tempo_bpm_ = tempo;
+  }
+
+  // Starts or stops the clock at `now`. Stopping keeps the beat reached; starting goes on from
+  // it, so the stopped time is not counted as played.
+  void SetPlaying(bool playing, TimePoint now) {
+    if (playing == playing_) {
+      return;
+    }
+    if (!playing) {
+      anchor_beat_ = Snapshot(now).beat;
+    }
+    anchor_time_ = now;
+    playing_ = playing;
+  }
+
+  // Beat `beat` starts at `when`. A bar position of 1 to beats_per_bar is kept; 0 (unknown) keeps
+  // the current bar.
+  void AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar, TimePoint when) {
     anchor_time_ = when;
+    anchor_beat_ = beat == 0 ? 1 : beat;
+    SetBarPosition(anchor_beat_, beat_within_bar);
+  }
+
+  // A beat with bar position `beat_within_bar` starts at `when`. The beat count goes on from the
+  // beat nearest to `when`; only the bar moves.
+  void AlignToBeatWithinBar(uint8_t beat_within_bar, TimePoint when) {
+    AlignToBeat(when);
+    SetBarPosition(anchor_beat_, beat_within_bar);
   }
 
   // A beat starts at `when`, but its bar position is unknown: count on from the beat nearest to
   // `when`, so the phase follows the sender and the bar count keeps going.
-  void AlignToBeat(std::chrono::steady_clock::time_point when) {
+  void AlignToBeat(TimePoint when) {
     const double interval_ms = 60000.0 / tempo_bpm_;
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(when - anchor_time_).count();
@@ -388,21 +443,18 @@ class BeatClock {
     anchor_time_ = when;
   }
 
-  BeatSnapshot Snapshot(std::chrono::steady_clock::time_point now) const {
+  BeatSnapshot Snapshot(TimePoint now) const {
     BeatSnapshot snapshot;
     snapshot.tempo_bpm = tempo_bpm_;
     snapshot.beat_interval_ms = 60000.0 / snapshot.tempo_bpm;
     snapshot.bar_interval_ms = snapshot.beat_interval_ms * beats_per_bar_;
+    const auto beat_duration = ToClock(snapshot.beat_interval_ms);
 
     if (!playing_) {
       snapshot.beat = anchor_beat_;
       snapshot.beat_within_bar = BeatWithinBar(anchor_beat_);
       snapshot.beat_time = now;
-      const auto beat_duration =
-          std::chrono::duration<double, std::milli>(snapshot.beat_interval_ms);
-      const auto beat_duration_clock =
-          std::chrono::duration_cast<std::chrono::steady_clock::duration>(beat_duration);
-      snapshot.next_beat_time = now + beat_duration_clock;
+      snapshot.next_beat_time = now + beat_duration;
       return snapshot;
     }
 
@@ -413,29 +465,40 @@ class BeatClock {
         beat_offset < 0 ? 0 : static_cast<uint32_t>(std::floor(beat_offset));
     snapshot.beat = anchor_beat_ + beat_delta;
     snapshot.beat_within_bar = BeatWithinBar(snapshot.beat);
-    const auto beat_duration =
-        std::chrono::duration<double, std::milli>(snapshot.beat_interval_ms);
-    const auto beat_duration_clock =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(beat_duration);
-    snapshot.beat_time = anchor_time_ + beat_duration_clock * beat_delta;
-    snapshot.next_beat_time = snapshot.beat_time + beat_duration_clock;
+    snapshot.beat_time = anchor_time_ + beat_duration * beat_delta;
+    snapshot.next_beat_time = snapshot.beat_time + beat_duration;
     return snapshot;
   }
 
  private:
+  static std::chrono::steady_clock::duration ToClock(double ms) {
+    return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double, std::milli>(ms));
+  }
+
+  // Beat `beat` has bar position `beat_within_bar`; out of range keeps the bar as it is.
+  void SetBarPosition(uint32_t beat, uint8_t beat_within_bar) {
+    if (beats_per_bar_ <= 0 || beat_within_bar == 0 || beat_within_bar > beats_per_bar_) {
+      return;
+    }
+    const int64_t offset = (static_cast<int64_t>(beat_within_bar) - 1) -
+                           (static_cast<int64_t>(beat) - 1) % beats_per_bar_;
+    bar_offset_ = static_cast<uint32_t>((offset % beats_per_bar_ + beats_per_bar_) % beats_per_bar_);
+  }
+
   uint8_t BeatWithinBar(uint32_t beat) const {
     if (beats_per_bar_ <= 0) {
       return 1;
     }
-    return static_cast<uint8_t>(((beat - 1) % beats_per_bar_) + 1);
+    return static_cast<uint8_t>(((beat - 1 + bar_offset_) % beats_per_bar_) + 1);
   }
 
   int beats_per_bar_ = 4;
   double tempo_bpm_ = 120.0;
   bool playing_ = false;
-  std::chrono::steady_clock::time_point anchor_time_;
+  TimePoint anchor_time_;
   uint32_t anchor_beat_ = 1;
-  uint8_t anchor_beat_within_bar_ = 1;
+  uint32_t bar_offset_ = 0;  // bar position of beat b: ((b - 1 + bar_offset_) % beats_per_bar) + 1
 };
 
 // Parse a beat packet (0x60 bytes) into BeatInfo.
@@ -514,9 +577,27 @@ double PitchToMultiplier(uint32_t pitch) {
 }
 
 // Convert percent (-100..+100) into raw pitch value.
+// The pitch field for `percent`. A pitch field holds -100 % (0) to +100 % (0x200000): a value
+// outside is clamped, and NaN is 0 %.
 uint32_t PitchFromPercent(double percent) {
+  if (std::isnan(percent)) {
+    percent = 0.0;
+  }
+  percent = std::min(100.0, std::max(-100.0, percent));
   return static_cast<uint32_t>(
       std::lround(percent * kNeutralPitch / 100.0) + kNeutralPitch);
+}
+
+// The highest tempo a BPM field (BPM x 100 in 16 bits) holds, and the lowest we clock.
+constexpr double kMaxTempoBpm = 655.35;
+constexpr double kMinTempoBpm = 1.0;
+
+// `bpm` limited to what the packets hold; `fallback` when it is not a positive number.
+double SaneTempo(double bpm, double fallback) {
+  if (!(bpm > 0.0) || !std::isfinite(bpm)) {
+    return fallback;
+  }
+  return std::min(kMaxTempoBpm, std::max(kMinTempoBpm, bpm));
 }
 
 // Beat payload template based on observed packets (see Analysis.tex beat packet layout).
@@ -545,24 +626,64 @@ const std::vector<uint8_t>& StatusPayloadTemplate() {
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x04,
-      0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x31, 0x2e, 0x34, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0xff, 0x00, 0x00, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-      0x7f, 0xff, 0xff, 0xff, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
-      0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x01, 0x00, 0x00,
-      0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01,
+      0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+      0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x34,
+      0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+      0x00, 0x00, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff,
+      0xff, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x01, 0x00, 0x00, 0x12, 0x34, 0x56,
+      0x78, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x07, 0x61, 0x00, 0x00, 0x06, 0x2f};
+      0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x07, 0x61, 0x00, 0x00, 0x06,
+      0x2f};
+  return payload;
+}
+
+// The fields of one CDJ status packet. The session and the test builder fill packets through
+// FillStatusPayload, so tests parse what the session sends.
+struct StatusFields {
+  uint8_t device_number = 0;
+  bool playing = false;
+  bool master = false;
+  bool synced = false;
+  uint8_t master_handoff_to = 0xff;
+  uint32_t pitch = kNeutralPitch;
+  uint32_t bpm_x100 = 0;
+  uint32_t beat = 0;
+  uint8_t beat_within_bar = 0;
+  uint32_t packet_counter = 0;
+};
+
+std::vector<uint8_t> FillStatusPayload(const StatusFields& f) {
+  std::vector<uint8_t> payload = StatusPayloadTemplate();
+  assert(payload.size() >= kOffsetStatusPayloadPacketCounter + 4);
+  payload[kOffsetStatusPayloadDeviceNumber] = f.device_number;
+  payload[kOffsetStatusPayloadDeviceNumber2] = f.device_number;
+  payload[kOffsetStatusPayloadPlayingFlag] = f.playing ? 1 : 0;
+  payload[kOffsetStatusPayloadDeviceNumber3] = f.device_number;
+  payload[kOffsetStatusPayloadPlayState] = f.playing ? 3 : 5;
+  payload[kOffsetStatusPayloadFlagByte] = static_cast<uint8_t>(
+      0x84 + (f.playing ? kStatusFlagPlaying : 0) + (f.master ? kStatusFlagMaster : 0) +
+      (f.synced ? kStatusFlagSynced : 0));
+  payload[kOffsetStatusPayloadPlayState2] = f.playing ? 0x7a : 0x7e;
+  payload[kOffsetStatusPayloadPlayState3] = f.playing ? 9 : 1;
+  payload[kOffsetStatusPayloadMasterFlag] = f.master ? 1 : 0;
+  payload[kOffsetStatusPayloadMasterHandoff] = f.master_handoff_to;
+  // A CDJ reports its pitch in four fields; all carry the same value.
+  WriteBe24(payload, kOffsetStatusPayloadPitch, f.pitch);
+  WriteBe24(payload, kOffsetStatusPayloadPitch2, f.pitch);
+  WriteBe24(payload, kOffsetStatusPayloadPitch3, f.pitch);
+  WriteBe24(payload, kOffsetStatusPayloadPitch4, f.pitch);
+  WriteBe16(payload, kOffsetStatusPayloadBpm, f.bpm_x100);
+  WriteBe32(payload, kOffsetStatusPayloadBeatNumber, f.beat);
+  payload[kOffsetStatusPayloadBeatWithinBar] = f.beat_within_bar;
+  WriteBe32(payload, kOffsetStatusPayloadPacketCounter, f.packet_counter);
   return payload;
 }
 
@@ -601,6 +722,10 @@ bool ParseKeepAlive(const uint8_t* data, size_t length, KeepAliveInfo* out) {
   if (data[kPacketTypeOffset] != static_cast<uint8_t>(PacketType::kDeviceKeepAlive)) {
     return false;
   }
+  // Other type 06 packets (a media slot response) have another length.
+  if (ReadBe16(data, kOffsetKeepAliveLength) != kKeepAlivePacketSize) {
+    return false;
+  }
   out->device_name = ParseDeviceName(data, length);
   if (out->device_name.empty()) {
     out->device_name = ParseDeviceNameAt(data, length, kDeviceNameOffset + 1);
@@ -626,21 +751,28 @@ std::string AddrToString(const sockaddr_in& addr) {
   return {};
 }
 
-void LogError(const std::string& message, const Config* config) {
+// Gives `message` to the log callback, or to stderr. False when the callback threw: it runs on
+// worker threads too, where an exception would end the process.
+bool LogError(const std::string& message, const Config* config) {
   if (config && config->log_callback) {
-    config->log_callback(message);
-    return;
+    try {
+      config->log_callback(message);
+    } catch (...) {
+      return false;
+    }
+    return true;
   }
   std::cerr << "[prolink] " << message << std::endl;
+  return true;
 }
 
-void LogCallbackError(const char* name, const Config* config) {
+bool LogCallbackError(const char* name, const Config* config) {
   std::string message = "callback threw exception: ";
   message += name;
-  LogError(message, config);
+  return LogError(message, config);
 }
 
-void LogSendError(const char* packet_type, ssize_t result, size_t expected,
+bool LogSendError(const char* packet_type, ssize_t result, size_t expected,
                   const Config* config) {
   std::ostringstream oss;
   if (result < 0) {
@@ -650,9 +782,9 @@ void LogSendError(const char* packet_type, ssize_t result, size_t expected,
     oss << "Partial send of " << packet_type << " packet: " << result
         << " of " << expected << " bytes";
   } else {
-    return;
+    return true;
   }
-  LogError(oss.str(), config);
+  return LogError(oss.str(), config);
 }
 
 }  // namespace
@@ -765,33 +897,48 @@ struct Session::Impl {
   friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                                        const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
+  friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
+  friend std::vector<uint8_t> test::SessionKeepAlivePacket(Session& session);
+  friend uint32_t test::LocalBeatNumber(Session& session);
 #endif
 
   explicit Impl(Config config)
       : config_(std::move(config)),
         clock_(config_.beats_per_bar) {
-    state_.tempo_bpm = config_.tempo_bpm;
+    state_.tempo_bpm = SaneTempo(config_.tempo_bpm, 120.0);
     state_.pitch = PitchFromPercent(config_.pitch_percent);
     state_.playing = config_.playing;
     state_.master = config_.master;
     state_.synced = config_.synced;
     clock_.SetTempo(state_.tempo_bpm);
     clock_.SetPlaying(state_.playing);
+    replay_mode_ = !config_.replay_file.empty();
+    if (replay_mode_) {  // a replay reads a capture: it must never transmit
+      config_.send_beats = config_.send_status = config_.send_announces = false;
+    }
+    local_addresses_ = LocalIpv4Addresses();
   }
 
   bool Start() {
+    if (OnWorkerThread()) {
+      // A worker cannot start its own session: it would join itself, or wait for the lock that the
+      // owner's Stop() holds while it joins this worker.
+      SetStartError("Start() was called from a callback; call it from another thread");
+      Log(GetLastError());
+      return false;
+    }
     bool started = false;
     std::string error;
     {
       std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
       started = StartLocked();
       if (!started) {
-        error = start_error_;
+        error = GetLastError();
       }
     }
     // Log after the lock is released: a log callback may call Stop().
     if (!started) {
-      LogError(error, &config_);
+      Log(error);
     }
     return started;
   }
@@ -805,21 +952,18 @@ struct Session::Impl {
       StopLocked();  // it stopped by itself (a replay ended): join, then start again
     }
     running_ = true;
-    start_error_.clear();
+    SetStartError("");
     std::string error;
     if (!config_.Validate(&error)) {
-      start_error_ = error;
+      SetStartError(error);
       running_ = false;
       return false;
     }
-    replay_mode_ = !config_.replay_file.empty();
-    if (replay_mode_) {  // a replay reads a capture: it must never transmit
-      config_.send_beats = config_.send_status = config_.send_announces = false;
-    }
-    if (!config_.replay_file.empty()) {
+    local_addresses_ = LocalIpv4Addresses();  // no worker runs now
+    if (replay_mode_) {
       replay_stream_.open(config_.replay_file, std::ios::binary | std::ios::in);
       if (!replay_stream_) {
-        start_error_ = "failed to open replay file: " + config_.replay_file;
+        SetStartError("failed to open replay file: " + config_.replay_file);
         running_ = false;
         return false;
       }
@@ -828,7 +972,7 @@ struct Session::Impl {
       capture_stream_.open(config_.capture_file,
                            std::ios::binary | std::ios::out | std::ios::trunc);
       if (!capture_stream_) {
-        start_error_ = "failed to open capture file: " + config_.capture_file;
+        SetStartError("failed to open capture file: " + config_.capture_file);
         running_ = false;
         replay_stream_.close();
         return false;
@@ -837,14 +981,14 @@ struct Session::Impl {
     const uint16_t beat_port = replay_mode_ ? 0 : kBeatPort;
     const uint16_t status_port = replay_mode_ ? 0 : kStatusPort;
     if (!beat_socket_.Open(beat_port, config_.bind_address, true, config_.share_ports)) {
-      start_error_ = beat_socket_.last_error();
+      SetStartError(beat_socket_.last_error());
       running_ = false;
       capture_stream_.close();
       replay_stream_.close();
       return false;
     }
     if (!status_socket_.Open(status_port, config_.bind_address, true, config_.share_ports)) {
-      start_error_ = status_socket_.last_error();
+      SetStartError(status_socket_.last_error());
       beat_socket_.Close();
       running_ = false;
       capture_stream_.close();
@@ -853,7 +997,7 @@ struct Session::Impl {
     }
     if (!replay_mode_) {
       if (!device_socket_.Open(kAnnouncePort, config_.bind_address, true, config_.share_ports)) {
-        start_error_ = device_socket_.last_error();
+        SetStartError(device_socket_.last_error());
         status_socket_.Close();
         beat_socket_.Close();
         running_ = false;
@@ -863,7 +1007,7 @@ struct Session::Impl {
       }
     }
     if (!announce_socket_.Open(0, config_.bind_address, true, false)) {
-      start_error_ = announce_socket_.last_error();
+      SetStartError(announce_socket_.last_error());
       device_socket_.Close();
       status_socket_.Close();
       beat_socket_.Close();
@@ -897,11 +1041,11 @@ struct Session::Impl {
         PruneLoop();
       });
     } catch (const std::exception& ex) {
-      start_error_ = std::string("thread start failed: ") + ex.what();
+      SetStartError(std::string("thread start failed: ") + ex.what());
       StopLocked();
       return false;
     } catch (...) {
-      start_error_ = "thread start failed: unknown error";
+      SetStartError("thread start failed: unknown error");
       StopLocked();
       return false;
     }
@@ -988,8 +1132,8 @@ struct Session::Impl {
 
   void SetTempo(double bpm) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    state_.tempo_bpm = bpm;
-    clock_.SetTempo(bpm);
+    state_.tempo_bpm = SaneTempo(bpm, state_.tempo_bpm);
+    clock_.SetTempo(state_.tempo_bpm);
     state_cv_.notify_all();
   }
 
@@ -1059,7 +1203,13 @@ struct Session::Impl {
   }
 
   std::string GetLastError() const {
+    std::lock_guard<std::mutex> lock(error_mutex_);
     return start_error_;
+  }
+
+  void SetStartError(std::string error) {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    start_error_ = std::move(error);
   }
 
   SessionMetrics GetMetrics() const {
@@ -1082,15 +1232,26 @@ struct Session::Impl {
     uint8_t beat_within_bar = 1;
   };
 
+  // Logs through the log callback; a callback that throws counts as a callback exception.
+  void Log(const std::string& message) {
+    if (!LogError(message, &config_)) {
+      metrics_.callback_exceptions.fetch_add(1);
+    }
+  }
+
   void RecordCallbackException(const char* name) {
     metrics_.callback_exceptions.fetch_add(1);
-    LogCallbackError(name, &config_);
+    if (!LogCallbackError(name, &config_)) {
+      metrics_.callback_exceptions.fetch_add(1);
+    }
   }
 
   void RecordSendResult(const char* packet_type, ssize_t result, size_t expected) {
     if (result < 0 || static_cast<size_t>(result) != expected) {
       metrics_.send_errors.fetch_add(1);
-      LogSendError(packet_type, result, expected, &config_);
+      if (!LogSendError(packet_type, result, expected, &config_)) {
+        metrics_.callback_exceptions.fetch_add(1);
+      }
       return;
     }
     metrics_.packets_sent.fetch_add(1);
@@ -1136,7 +1297,7 @@ struct Session::Impl {
       return false;
     }
     if (length > kMaxReplayPacketSize) {
-      LogError("Replay packet too large, aborting", &config_);
+      Log("Replay packet too large, aborting");
       return false;
     }
     std::vector<uint8_t> data(length);
@@ -1158,15 +1319,21 @@ struct Session::Impl {
 
   // A packet we sent ourselves: our device number from our own address. The same number from
   // another host is a real device (rekordbox, another tool) and is kept.
+  // Our own broadcasts loop back to our sockets. A packet is ours when it has our device number
+  // and comes from device_ip or, without device_ip, from one of this host's addresses.
   bool IsOwnPacket(const uint8_t* data, size_t length, uint8_t type,
                    const std::string& from) const {
-    if (config_.device_ip.empty() || from != config_.device_ip) {
-      return false;
-    }
     const size_t offset = type == static_cast<uint8_t>(PacketType::kDeviceKeepAlive)
                               ? kOffsetKeepAliveDeviceNumber
                               : kOffsetDeviceNumber;
-    return length > offset && data[offset] == config_.device_number;
+    if (from.empty() || length <= offset || data[offset] != config_.device_number) {
+      return false;
+    }
+    if (!config_.device_ip.empty()) {
+      return from == config_.device_ip;
+    }
+    return std::find(local_addresses_.begin(), local_addresses_.end(), from) !=
+           local_addresses_.end();
   }
 
   void ProcessPacket(const uint8_t* data, size_t length,
@@ -1266,71 +1433,57 @@ struct Session::Impl {
       return;
     }
     std::array<uint8_t, kMaxReplayPacketSize> buffer{};  // CDJ-3000 status packets reach 1152 bytes
+    struct Source {
+      UdpSocket* socket;
+      uint16_t port;
+    };
+    const std::array<Source, 3> sources = {{{&beat_socket_, kBeatPort},
+                                            {&status_socket_, kStatusPort},
+                                            {&device_socket_, kAnnouncePort}}};
     while (running_) {
-      fd_set readfds;
-      FD_ZERO(&readfds);
-      int max_fd = -1;
-      const int beat_fd = beat_socket_.fd();
-      const int status_fd = status_socket_.fd();
-      const int device_fd = device_socket_.fd();
-      if (beat_fd >= 0) {
-        FD_SET(beat_fd, &readfds);
-        max_fd = std::max(max_fd, beat_fd);
+      // poll(), not select(): select() cannot wait on a descriptor of FD_SETSIZE (1024) or more.
+      std::array<pollfd, 3> fds{};
+      std::array<const Source*, 3> polled{};
+      nfds_t count = 0;
+      for (const auto& source : sources) {
+        if (source.socket->fd() >= 0) {
+          fds[count].fd = source.socket->fd();
+          fds[count].events = POLLIN;
+          polled[count] = &source;
+          ++count;
+        }
       }
-      if (status_fd >= 0) {
-        FD_SET(status_fd, &readfds);
-        max_fd = std::max(max_fd, status_fd);
-      }
-      if (device_fd >= 0) {
-        FD_SET(device_fd, &readfds);
-        max_fd = std::max(max_fd, device_fd);
-      }
-      if (max_fd < 0) {
+      if (count == 0) {
         if (!running_) {
           return;
         }
-        LogError("RecvLoop: no valid sockets, stopping", &config_);
+        Log("RecvLoop: no valid sockets, stopping");
         RequestStop();
         return;
       }
-      timeval tv{};
-      tv.tv_sec = 0;
-      tv.tv_usec = 200000;
-      const int ready = ::select(max_fd + 1, &readfds, nullptr, nullptr, &tv);
-      if (ready <= 0) {
+      const int ready = ::poll(fds.data(), count, 200);
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        Log(std::string("RecvLoop: poll failed: ") + std::strerror(errno));
+        if (!SleepFor(std::chrono::milliseconds(50))) {  // do not spin on a lasting error
+          return;
+        }
         continue;
       }
-      if (beat_fd >= 0 && FD_ISSET(beat_fd, &readfds)) {
-        sockaddr_in addr{};
-        socklen_t addr_len = sizeof(addr);
-        const ssize_t bytes = beat_socket_.RecvFrom(buffer.data(), buffer.size(),
-                                                    &addr, &addr_len);
-        if (bytes > 0) {
-          const size_t length = static_cast<size_t>(bytes);
-          CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr), kBeatPort);
+      for (nfds_t i = 0; ready > 0 && i < count; ++i) {
+        if ((fds[i].revents & (POLLIN | POLLERR)) == 0) {
+          continue;
         }
-      }
-      if (status_fd >= 0 && FD_ISSET(status_fd, &readfds)) {
         sockaddr_in addr{};
         socklen_t addr_len = sizeof(addr);
-        const ssize_t bytes = status_socket_.RecvFrom(buffer.data(), buffer.size(),
-                                                      &addr, &addr_len);
+        const ssize_t bytes =
+            polled[i]->socket->RecvFrom(buffer.data(), buffer.size(), &addr, &addr_len);
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr), kStatusPort);
-        }
-      }
-      if (device_fd >= 0 && FD_ISSET(device_fd, &readfds)) {
-        sockaddr_in addr{};
-        socklen_t addr_len = sizeof(addr);
-        const ssize_t bytes = device_socket_.RecvFrom(buffer.data(), buffer.size(),
-                                                      &addr, &addr_len);
-        if (bytes > 0) {
-          const size_t length = static_cast<size_t>(bytes);
-          CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr), kAnnouncePort);
+          ProcessPacket(buffer.data(), length, AddrToString(addr), polled[i]->port);
         }
       }
     }
@@ -1342,12 +1495,13 @@ struct Session::Impl {
       uint64_t timestamp = 0;
       std::vector<uint8_t> packet;
       if (!ReadReplayPacket(&timestamp, &packet)) {
-        LogError("Replay file exhausted, stopping", &config_);
+        Log("Replay file exhausted, stopping");
         RequestStop();
         return;
       }
       if (last_timestamp != 0 && timestamp >= last_timestamp) {
-        const uint64_t delta_us = timestamp - last_timestamp;
+        // A corrupt capture can hold any gap: cap it, or the conversion to a sleep overflows.
+        const uint64_t delta_us = std::min<uint64_t>(timestamp - last_timestamp, kMaxReplayGapUs);
         if (!SleepFor(std::chrono::microseconds(delta_us))) {
           return;
         }
@@ -1392,6 +1546,17 @@ struct Session::Impl {
     }
   }
 
+  // `device` is no longer the tempo master (it said so, or it left). Call under state_mutex_.
+  void ForgetMasterLocked(uint8_t device) {
+    if (master_status_.has_value() && master_status_->device_number == device) {
+      master_status_.reset();
+    }
+    if (master_device_number_ == device) {
+      master_device_number_ = 0;
+      master_beat_number_ = 0;
+    }
+  }
+
   // Handle an incoming status packet (updates tempo master state).
   void HandleStatus(const StatusInfo& info) {
     StatusCallback cb_copy;
@@ -1407,6 +1572,7 @@ struct Session::Impl {
       }
     }
     bool should_request_new_master = false;
+    bool log_master_changed = false;
     uint8_t request_target = 0;
     if (info.is_master) {
       const auto now = std::chrono::steady_clock::now();
@@ -1419,7 +1585,7 @@ struct Session::Impl {
           master_request_time_ = std::chrono::steady_clock::time_point{};
           master_request_start_time_ = std::chrono::steady_clock::time_point{};
         } else {
-          LogError("Master changed during handoff request, restarting", &config_);
+          log_master_changed = true;
           requesting_master_from_ = info.device_number;
           master_request_attempts_ = 1;
           master_request_time_ = now;
@@ -1428,19 +1594,36 @@ struct Session::Impl {
           should_request_new_master = true;
         }
       }
+      const bool new_master = master_device_number_ != info.device_number;
       master_status_ = info;
       master_device_number_ = info.device_number;
       if (info.beat.has_value()) {
         master_beat_number_ = info.beat.value();
       }
-      if (config_.follow_master && info.bpm.has_value() && info.beat.has_value()) {
-        const double bpm = info.bpm.value() / 100.0;
+      if (config_.follow_master && info.bpm.has_value()) {
+        // Follow the master's effective tempo (track tempo x pitch), with a neutral pitch of our
+        // own, so the tempo we clock and report is the one the master plays.
+        const double bpm = SaneTempo(info.bpm.value() / 100.0 * info.pitch / kNeutralPitch,
+                                     state_.tempo_bpm);
         state_.tempo_bpm = bpm;
-        clock_.SetTempo(bpm);
-        clock_.AlignToBeatNumber(info.beat.value(), info.beat_within_bar, now);
+        state_.pitch = kNeutralPitch;
+        clock_.SetTempo(bpm, now);
         state_.synced = true;
-        last_sent_beat_ = 0;
+        // A status says which beat is playing, not when it started: the master's beat packets set
+        // the phase. Only a new master's first status sets the beat, as a first guess.
+        if (new_master && info.beat.has_value()) {
+          clock_.AlignToBeatNumber(info.beat.value(), info.beat_within_bar, now);
+          last_sent_beat_ = 0;
+        }
       }
+    }
+    // Log and send after the lock is released: a log callback may call Stop().
+    if (log_master_changed) {
+      Log("Master changed during handoff request, restarting");
+    }
+    if (!info.is_master) {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      ForgetMasterLocked(info.device_number);
     }
     if (should_request_new_master) {
       SendMasterHandoffRequestInternal(request_target);
@@ -1455,14 +1638,15 @@ struct Session::Impl {
       master_request_attempts_ = 0;
       master_request_start_time_ = std::chrono::steady_clock::time_point{};
     }
-    if (handoff_to_device_ != 0xff && info.device_number == handoff_to_device_ &&
-        info.is_master) {
+    if (info.is_master) {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      state_.master = false;
-      handoff_to_device_ = 0xff;
-      master_request_time_ = std::chrono::steady_clock::time_point{};
-      master_request_attempts_ = 0;
-      master_request_start_time_ = std::chrono::steady_clock::time_point{};
+      if (handoff_to_device_ != 0xff && info.device_number == handoff_to_device_) {
+        state_.master = false;
+        handoff_to_device_ = 0xff;
+        master_request_time_ = std::chrono::steady_clock::time_point{};
+        master_request_attempts_ = 0;
+        master_request_start_time_ = std::chrono::steady_clock::time_point{};
+      }
     }
   }
 
@@ -1470,11 +1654,14 @@ struct Session::Impl {
   void BeatLoop() {
     while (running_) {
       std::unique_lock<std::mutex> lock(state_mutex_);
-      state_cv_.wait_for(lock, std::chrono::milliseconds(100), [this]() {
+      const bool sending = state_cv_.wait_for(lock, std::chrono::milliseconds(100), [this]() {
         return !running_ || (config_.send_beats && state_.playing);
       });
       if (!running_) {
         return;
+      }
+      if (!sending) {
+        continue;  // paused: do not sleep a beat, or the first beat after play comes late
       }
       BeatSnapshot snapshot = clock_.Snapshot(std::chrono::steady_clock::now());
       const auto next_time = snapshot.next_beat_time;
@@ -1502,26 +1689,46 @@ struct Session::Impl {
   // Periodically broadcast keep-alive packets on port 50000.
   // Also sends unicast announces to each known device (helps on iOS
   // where broadcast sends may be blocked).
+  // The keep-alive for now: it counts the active devices this session has seen.
+  std::vector<uint8_t> BuildKeepAliveInternal() {
+    size_t active = 0;
+    {
+      std::lock_guard<std::mutex> lock(devices_mutex_);
+      for (const auto& entry : devices_) {
+        if (entry.second.active) ++active;
+      }
+    }
+    const auto devices_seen = static_cast<uint8_t>(std::min<size_t>(1 + active, 0xff));
+    return BuildKeepAlive(config_.device_number, config_.device_type, config_.device_name,
+                          config_.mac_address, config_.device_ip, devices_seen);
+  }
+
   void AnnounceLoop() {
     if (config_.device_ip.empty()) {
       return;
     }
-    const auto packet = BuildAnnouncePacket(config_);
     const auto broadcast_addr = MakeSockaddr(config_.announce_address, kAnnouncePort);
     while (running_) {
-      // Try broadcast first
+      const auto packet = BuildKeepAliveInternal();
       const ssize_t result = announce_socket_.SendTo(packet, broadcast_addr);
       RecordSendResult("announce", result, packet.size());
 
-      // Also send unicast to each known device (workaround for iOS
-      // broadcast restrictions)
+      // Also unicast to each active device (some hosts, such as iOS, block broadcast sends).
+      // Copy the addresses under the lock and send after it: a send can block.
+      std::vector<std::string> targets;
       {
         std::lock_guard<std::mutex> lock(devices_mutex_);
         for (const auto& [num, record] : devices_) {
-          if (record.info.ip_address.empty()) continue;
-          const auto unicast_addr = MakeSockaddr(record.info.ip_address, kAnnouncePort);
-          announce_socket_.SendTo(packet, unicast_addr);
+          if (!record.active || num == config_.device_number ||
+              record.info.ip_address.empty()) {
+            continue;
+          }
+          targets.push_back(record.info.ip_address);
         }
+      }
+      for (const auto& ip : targets) {
+        const ssize_t sent = announce_socket_.SendTo(packet, MakeSockaddr(ip, kAnnouncePort));
+        RecordSendResult("announce", sent, packet.size());
       }
 
       if (!SleepFor(std::chrono::milliseconds(config_.announce_interval_ms))) {
@@ -1541,6 +1748,8 @@ struct Session::Impl {
   }
 
   void RunPrune(std::chrono::steady_clock::time_point now) {
+    // Held across the change and its events, so device events come one at a time and in order.
+    std::lock_guard<std::mutex> events(device_event_mutex_);
     std::vector<DeviceInfo> expired;
     {
       std::lock_guard<std::mutex> lock(devices_mutex_);
@@ -1561,6 +1770,12 @@ struct Session::Impl {
         } else {
           ++it;
         }
+      }
+    }
+    if (!expired.empty()) {  // after devices_mutex_: the locks are taken one at a time
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      for (const auto& device : expired) {
+        ForgetMasterLocked(device.device_number);
       }
     }
     DeviceEventCallback dev_event_cb_copy;
@@ -1627,11 +1842,8 @@ struct Session::Impl {
     RecordSendResult("beat", result, packet.size());
   }
 
-  // Build and broadcast a CDJ status packet.
-  void SendStatusInternal() {
-    if (!config_.send_status) {
-      return;
-    }
+  // The status packet for the current state. Counts one packet.
+  std::vector<uint8_t> BuildStatusPacketInternal() {
     State snapshot_state;
     BeatSnapshot beat_snapshot;
     uint32_t packet_counter = 0;
@@ -1644,32 +1856,26 @@ struct Session::Impl {
       handoff_to_device = handoff_to_device_;
     }
 
-    std::vector<uint8_t> payload = StatusPayloadTemplate();
-    assert(payload.size() >= kOffsetStatusPayloadPacketCounter + 4);
-    payload[kOffsetStatusPayloadDeviceNumber] = config_.device_number;
-    payload[kOffsetStatusPayloadDeviceNumber2] = config_.device_number;
-    payload[kOffsetStatusPayloadPlayingFlag] = snapshot_state.playing ? 1 : 0;
-    payload[kOffsetStatusPayloadDeviceNumber3] = config_.device_number;
-    payload[kOffsetStatusPayloadPlayState] = snapshot_state.playing ? 3 : 5;
-    payload[kOffsetStatusPayloadFlagByte] = static_cast<uint8_t>(0x84 +
-        (snapshot_state.playing ? 0x40 : 0) +
-        (snapshot_state.master ? 0x20 : 0) +
-        (snapshot_state.synced ? 0x10 : 0));
-    payload[kOffsetStatusPayloadPlayState2] = snapshot_state.playing ? 0x7a : 0x7e;
-    payload[kOffsetStatusPayloadPlayState3] = snapshot_state.playing ? 9 : 1;
-    payload[kOffsetStatusPayloadMasterFlag] = snapshot_state.master ? 1 : 0;
-    payload[kOffsetStatusPayloadMasterHandoff] =
-        snapshot_state.master ? handoff_to_device : 0xff;
+    StatusFields fields;
+    fields.device_number = config_.device_number;
+    fields.playing = snapshot_state.playing;
+    fields.master = snapshot_state.master;
+    fields.synced = snapshot_state.synced;
+    fields.master_handoff_to = snapshot_state.master ? handoff_to_device : 0xff;
+    fields.pitch = snapshot_state.pitch;
+    fields.bpm_x100 = static_cast<uint32_t>(std::lround(snapshot_state.tempo_bpm * 100));
+    fields.beat = beat_snapshot.beat;
+    fields.beat_within_bar = beat_snapshot.beat_within_bar;
+    fields.packet_counter = packet_counter;
+    return BuildPacket(PacketType::kCdjStatus, config_.device_name, FillStatusPayload(fields));
+  }
 
-    WriteBe24(payload, kOffsetStatusPayloadPitch, snapshot_state.pitch);
-    WriteBe16(payload, kOffsetStatusPayloadBpm,
-              static_cast<uint32_t>(std::lround(snapshot_state.tempo_bpm * 100)));
-    WriteBe32(payload, kOffsetStatusPayloadBeatNumber, beat_snapshot.beat);
-    payload[kOffsetStatusPayloadBeatWithinBar] = beat_snapshot.beat_within_bar;
-    WriteBe32(payload, kOffsetStatusPayloadPacketCounter, packet_counter);
-
-    const auto packet =
-        BuildPacket(PacketType::kCdjStatus, config_.device_name, payload);
+  // Build and broadcast a CDJ status packet.
+  void SendStatusInternal() {
+    if (!config_.send_status) {
+      return;
+    }
+    const auto packet = BuildStatusPacketInternal();
     const auto addr = MakeSockaddr(config_.broadcast_address, kStatusPort);
     const ssize_t result = status_socket_.SendTo(packet, addr);
     RecordSendResult("status", result, packet.size());
@@ -1682,6 +1888,7 @@ struct Session::Impl {
     if (info.device_number == 0x19 && info.device_name == "NXS-GW") {
       return;
     }
+    std::lock_guard<std::mutex> events(device_event_mutex_);  // see RunPrune
     const auto now = std::chrono::steady_clock::now();
     DeviceInfo snapshot;
     DeviceEventType event_type = DeviceEventType::kSeen;
@@ -1758,6 +1965,7 @@ struct Session::Impl {
     if (device_number == 0) {
       return;
     }
+    std::lock_guard<std::mutex> events(device_event_mutex_);  // see RunPrune
     const auto now = std::chrono::steady_clock::now();
     DeviceInfo snapshot;
     DeviceEventType event_type = DeviceEventType::kSeen;
@@ -1831,11 +2039,14 @@ struct Session::Impl {
   // The address of a device we know. A command is never broadcast to every player: with no known
   // address it is not sent at all.
   std::optional<sockaddr_in> CommandAddress(uint8_t device, const char* what) {
+    if (replay_mode_) {
+      Log(std::string(what) + " not sent: a replay never transmits");
+      return std::nullopt;
+    }
     const auto ip = LookupDeviceIp(device);
     if (!ip) {
-      LogError(std::string(what) + " not sent: device " + std::to_string(device) +
-                   " has no known address",
-               &config_);
+      Log(std::string(what) + " not sent: device " + std::to_string(device) +
+          " has no known address");
       return std::nullopt;
     }
     return MakeSockaddr(*ip, kBeatPort);
@@ -2040,6 +2251,9 @@ struct Session::Impl {
   StatusCallback status_cb_;
   DeviceCallback device_cb_;
   DeviceEventCallback device_event_cb_;
+  // Taken first, then devices_mutex_: a device change and its callbacks happen as one step.
+  std::mutex device_event_mutex_;
+  mutable std::mutex error_mutex_;  // guards start_error_
   std::string start_error_;
   SessionMetricsAtomic metrics_;
 
@@ -2066,7 +2280,8 @@ struct Session::Impl {
   mutable std::mutex capture_mutex_;
   std::ofstream capture_stream_;
   std::ifstream replay_stream_;
-  bool replay_mode_ = false;
+  bool replay_mode_ = false;  // set in the constructor only
+  std::vector<std::string> local_addresses_;  // written only while no worker runs
 
   std::thread recv_thread_;
   std::thread beat_thread_;
@@ -2140,6 +2355,14 @@ BeatClockTester::~BeatClockTester() = default;
 void BeatClockTester::SetTempo(double bpm) { impl_->clock.SetTempo(bpm); }
 
 void BeatClockTester::SetPlaying(bool playing) { impl_->clock.SetPlaying(playing); }
+
+void BeatClockTester::SetTempo(double bpm, std::chrono::steady_clock::time_point now) {
+  impl_->clock.SetTempo(bpm, now);
+}
+
+void BeatClockTester::SetPlaying(bool playing, std::chrono::steady_clock::time_point now) {
+  impl_->clock.SetPlaying(playing, now);
+}
 
 void BeatClockTester::AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar,
                                         std::chrono::steady_clock::time_point when) {
@@ -2235,26 +2458,17 @@ std::vector<uint8_t> BuildStatusPacket(uint8_t device_number,
                                        bool is_synced,
                                        bool is_playing,
                                        uint8_t master_handoff_to) {
-  std::vector<uint8_t> payload = StatusPayloadTemplate();
-  assert(payload.size() >= kOffsetStatusPayloadPacketCounter + 4);
-  payload[kOffsetStatusPayloadDeviceNumber] = device_number;
-  uint8_t flags = 0;
-  if (is_master) {
-    flags |= kStatusFlagMaster;
-  }
-  if (is_synced) {
-    flags |= kStatusFlagSynced;
-  }
-  if (is_playing) {
-    flags |= kStatusFlagPlaying;
-  }
-  payload[kOffsetStatusPayloadFlagByte] = flags;
-  payload[kOffsetStatusPayloadMasterHandoff] = master_handoff_to;
-  WriteBe24(payload, kOffsetStatusPayloadPitch, pitch);
-  WriteBe16(payload, kOffsetStatusPayloadBpm, bpm);
-  WriteBe32(payload, kOffsetStatusPayloadBeatNumber, beat_number);
-  payload[kOffsetStatusPayloadBeatWithinBar] = beat_within_bar;
-  return BuildPacket(PacketType::kCdjStatus, device_name, payload);
+  StatusFields fields;
+  fields.device_number = device_number;
+  fields.playing = is_playing;
+  fields.master = is_master;
+  fields.synced = is_synced;
+  fields.master_handoff_to = master_handoff_to;
+  fields.pitch = pitch;
+  fields.bpm_x100 = bpm;
+  fields.beat = beat_number;
+  fields.beat_within_bar = beat_within_bar;
+  return BuildPacket(PacketType::kCdjStatus, device_name, FillStatusPayload(fields));
 }
 
 std::vector<uint8_t> BuildKeepAlivePacket(uint8_t device_number,
@@ -2262,39 +2476,7 @@ std::vector<uint8_t> BuildKeepAlivePacket(uint8_t device_number,
                                           const std::string& device_name,
                                           const std::array<uint8_t, 6>& mac_address,
                                           const std::string& ip_address) {
-  std::array<uint8_t, 4> ip_bytes{};
-  if (!ip_address.empty()) {
-    in_addr addr{};
-    if (inet_pton(AF_INET, ip_address.c_str(), &addr) == 1) {
-      std::memcpy(ip_bytes.data(), &addr, ip_bytes.size());
-    }
-  }
-
-  std::array<uint8_t, kDeviceNameLength> name_bytes{};
-  const size_t copy_len = std::min(device_name.size(), name_bytes.size());
-  std::memcpy(name_bytes.data(), device_name.data(), copy_len);
-
-  std::vector<uint8_t> packet;
-  packet.reserve(kKeepAlivePacketSize);
-  packet.insert(packet.end(), kProlinkHeader, kProlinkHeader + kHeaderSize);
-  packet.push_back(static_cast<uint8_t>(PacketType::kDeviceKeepAlive));
-  packet.push_back(0x00);
-  packet.insert(packet.end(), name_bytes.begin(), name_bytes.end());
-  packet.push_back(0x01);
-  packet.push_back(0x02);
-  packet.push_back(0x00);
-  packet.push_back(static_cast<uint8_t>(kKeepAlivePacketSize));
-  packet.push_back(device_number);
-  packet.push_back(device_type);
-  packet.insert(packet.end(), mac_address.begin(), mac_address.end());
-  packet.insert(packet.end(), ip_bytes.begin(), ip_bytes.end());
-  packet.push_back(0x01);
-  packet.push_back(0x00);
-  packet.push_back(0x00);
-  packet.push_back(0x00);
-  packet.push_back(device_type);
-  packet.push_back(0x00);
-  return packet;
+  return BuildKeepAlive(device_number, device_type, device_name, mac_address, ip_address, 1);
 }
 
 bool ParseBeatPacket(const std::vector<uint8_t>& data, BeatInfo* out) {
@@ -2369,6 +2551,19 @@ void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
 bool IsLocalMaster(Session& session) {
   std::lock_guard<std::mutex> lock(session.impl_->state_mutex_);
   return session.impl_->state_.master;
+}
+
+std::vector<uint8_t> SessionStatusPacket(Session& session) {
+  return session.impl_->BuildStatusPacketInternal();
+}
+
+std::vector<uint8_t> SessionKeepAlivePacket(Session& session) {
+  return session.impl_->BuildKeepAliveInternal();
+}
+
+uint32_t LocalBeatNumber(Session& session) {
+  std::lock_guard<std::mutex> lock(session.impl_->state_mutex_);
+  return session.impl_->clock_.Snapshot(std::chrono::steady_clock::now()).beat;
 }
 
 }  // namespace test

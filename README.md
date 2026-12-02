@@ -56,7 +56,7 @@ cmake --build .
 ./prolink_virtual_cdj_interactive 192.168.1.100 192.168.1.255 aa:bb:cc:dd:ee:ff 7 MyController 128
 ```
 
-**Discover devices and test sync control:**
+**Discover devices (add `--control <player>` to test sync control on an isolated network):**
 ```bash
 ./prolink_control_demo
 ```

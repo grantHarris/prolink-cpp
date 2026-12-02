@@ -7,14 +7,30 @@ add_library(prolink_cpp
   src/remotedb.cpp
 )
 
+add_library(prolink::prolink ALIAS prolink_cpp)
+
 target_include_directories(prolink_cpp PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 target_compile_features(prolink_cpp PUBLIC cxx_std_17)
 
-option(PROLINK_BUILD_TESTS "Build prolink_cpp tests" ON)
+# The library runs worker threads. Older glibc (before 2.34) needs an explicit pthread link.
+find_package(Threads REQUIRED)
+target_link_libraries(prolink_cpp PUBLIC Threads::Threads)
+
+# Tests and examples build by default only when this is the top-level project. Inside another
+# project (add_subdirectory, FetchContent) they are off unless asked for.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(PROLINK_TOP_LEVEL ON)
+else()
+  set(PROLINK_TOP_LEVEL OFF)
+endif()
+option(PROLINK_BUILD_TESTS "Build prolink_cpp tests" ${PROLINK_TOP_LEVEL})
+option(PROLINK_BUILD_EXAMPLES "Build the example programs" ${PROLINK_TOP_LEVEL})
 option(PROLINK_FETCH_GTEST "Fetch GoogleTest if not found" OFF)
+
+if(PROLINK_BUILD_EXAMPLES)
 
 add_executable(prolink_listener
   examples/listener.cpp
@@ -35,6 +51,8 @@ add_executable(prolink_virtual_cdj_interactive
   examples/virtual_cdj_interactive.cpp
 )
 target_link_libraries(prolink_virtual_cdj_interactive PRIVATE prolink_cpp)
+
+endif()
 
 if(PROLINK_BUILD_TESTS)
   enable_testing()

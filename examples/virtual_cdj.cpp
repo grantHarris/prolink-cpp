@@ -36,7 +36,9 @@ bool ParseMac(const std::string& text, std::array<uint8_t, 6>* out) {
 int main(int argc, char** argv) {
   if (argc < 4) {
     std::cout << "Usage: prolink_virtual_cdj <device_ip> <broadcast_ip> <mac> "
-                 "[device_id] [name] [tempo] [--follow-master]\n";
+                 "[device_id] [name] [tempo] [--follow-master | --master]\n"
+                 "Sends status and beats as a player. Test on an isolated network, never at a "
+                 "gig.\n";
     return 1;
   }
 
@@ -50,6 +52,10 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // Optional positional arguments, in order: device id, name, tempo. Counting them (instead of
+  // testing for default values) keeps "7 MyCDJ 128" from reading the name as a device number.
+  int positional = 0;
+  bool claim_master = false;
   for (int i = 4; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--follow-master") {
@@ -57,17 +63,29 @@ int main(int argc, char** argv) {
       config.synced = true;
       continue;
     }
-    if (config.device_number == 0x07) {
-      config.device_number = static_cast<uint8_t>(std::atoi(arg.c_str()));
-    } else if (config.device_name == "prolink-cpp") {
-      config.device_name = arg;
-    } else if (config.tempo_bpm == 120.0) {
-      config.tempo_bpm = std::atof(arg.c_str());
+    if (arg == "--master") {
+      claim_master = true;
+      continue;
+    }
+    switch (positional++) {
+      case 0:
+        config.device_number = static_cast<uint8_t>(std::atoi(arg.c_str()));
+        break;
+      case 1:
+        config.device_name = arg;
+        break;
+      case 2:
+        config.tempo_bpm = std::atof(arg.c_str());
+        break;
+      default:
+        std::cerr << "Unexpected argument: " << arg << "\n";
+        return 1;
     }
   }
 
   config.playing = true;
-  config.master = !config.follow_master;
+  // Claiming master without a handoff puts two masters on the network: only on request.
+  config.master = claim_master && !config.follow_master;
   config.send_beats = true;
   config.send_status = true;
   config.send_announces = true;

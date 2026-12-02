@@ -1,12 +1,23 @@
-// Example: discover devices and exercise sync/master control.
+// Example: discover devices. With --control <device-number> it also turns sync on and off on that
+// player and requests the tempo master role. Those commands change a live player: use them only on
+// an isolated test network, never at a gig.
 #include "prolink/prolink.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <thread>
 
-int main() {
+int main(int argc, char** argv) {
+  int control_target = 0;
+  if (argc == 3 && std::string(argv[1]) == "--control") {
+    control_target = std::atoi(argv[2]);
+  } else if (argc != 1) {
+    std::cerr << "Usage: prolink_control_demo [--control <device-number>]\n";
+    return 1;
+  }
+
   prolink::Config config;
   config.send_beats = false;
   config.send_status = false;
@@ -46,17 +57,16 @@ int main() {
               << ") ip=" << device.ip_address << std::endl;
   }
 
-  if (!devices.empty()) {
-    const auto target = devices.front().device_number;
+  if (control_target != 0) {
+    const auto target = static_cast<uint8_t>(control_target);
     std::cout << "Sending sync ON to device " << +target << std::endl;
     session.SendSyncControl(target, prolink::SyncCommand::kEnableSync);
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     std::cout << "Sending sync OFF to device " << +target << std::endl;
     session.SendSyncControl(target, prolink::SyncCommand::kDisableSync);
+    std::cout << "Requesting master role" << std::endl;
+    session.RequestMasterRole();
   }
-
-  std::cout << "Requesting master role" << std::endl;
-  session.RequestMasterRole();
 
   std::cout << "Press Enter to stop." << std::endl;
   std::string line;

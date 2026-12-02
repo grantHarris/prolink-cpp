@@ -41,7 +41,7 @@ Perfect for:
 
 ### Usage:
 ```bash
-./prolink_virtual_cdj <device_ip> <broadcast_ip> <mac> [device_id] [name] [tempo]
+./prolink_virtual_cdj <device_ip> <broadcast_ip> <mac> [device_id] [name] [tempo] [--follow-master | --master]
 ```
 
 **Example:**
@@ -161,9 +161,9 @@ $ ./prolink_virtual_cdj_interactive 10.0.0.82 10.0.0.255 b6:5f:9c:63:d6:7d 2 Tes
 - NOT the generic broadcast 255.255.255.255
 
 **Device IDs:**
-- Use 1-4 if you want to act like a real player
-- Use 5-15 for virtual/software devices
-- Use 16+ for custom applications
+- CDJ-3000 booths use player numbers 1-6, so never take those in a club
+- Use 7-15 for virtual/software devices, and check that no other device (rekordbox, Beat Link,
+  a lighting tool) already uses the number
 
 **Testing Master Handoff:**
 1. Start with master=false (slave)
@@ -185,20 +185,21 @@ $ ./prolink_virtual_cdj_interactive 10.0.0.82 10.0.0.255 b6:5f:9c:63:d6:7d 2 Tes
 ### What it does:
 - Discovers all devices on the network
 - Displays device information
-- Demonstrates sending sync control packets
-- Shows master handoff request flow
+- With `--control <device-number>` only: sends sync ON then OFF to that player and requests the
+  tempo master role. These commands change a live player: use them only on an isolated test
+  network, never at a gig.
 
 ### Usage:
 ```bash
-./prolink_control_demo
+./prolink_control_demo                 # discovery only
+./prolink_control_demo --control 3     # also sync on/off and master request to player 3
 ```
 
-Waits 5 seconds for discovery, then:
-1. Lists all discovered devices
-2. Sends sync ON to first device
-3. Waits 500ms
-4. Sends sync OFF to first device
-5. Requests master role
+Waits 5 seconds for discovery, lists the devices, and with `--control`:
+1. Sends sync ON to the given player
+2. Waits 500ms
+3. Sends sync OFF to the given player
+4. Requests the tempo master role
 
 ### Use case:
 - Understanding device discovery
@@ -209,7 +210,7 @@ Waits 5 seconds for discovery, then:
 
 ## 🚀 Building the Examples
 
-All examples are built automatically when you build the project:
+The examples build by default when this is the top-level project (`PROLINK_BUILD_EXAMPLES`; off inside another project):
 
 ```bash
 mkdir build && cd build

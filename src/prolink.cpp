@@ -261,7 +261,8 @@ class UdpSocket {
   UdpSocket() = default;
   ~UdpSocket() { Close(); }
 
-  bool Open(uint16_t port, const std::string& bind_address, bool allow_broadcast) {
+  bool Open(uint16_t port, const std::string& bind_address, bool allow_broadcast,
+            bool share_port) {
     if (fd_ >= 0) {
       return true;
     }
@@ -270,11 +271,18 @@ class UdpSocket {
       last_error_ = "socket() failed: " + std::string(std::strerror(errno));
       return false;
     }
-    int reuse = 1;
-    if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
-      last_error_ = "setsockopt(SO_REUSEADDR) failed: " + std::string(std::strerror(errno));
-      Close();
-      return false;
+    // Both options follow share_port: on Linux, SO_REUSEADDR alone lets two UDP sockets bind one
+    // port, and the OS then gives each unicast packet to only one of them.
+    if (share_port) {
+      int reuse = 1;
+      if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+        last_error_ = "setsockopt(SO_REUSEADDR) failed: " + std::string(std::strerror(errno));
+        Close();
+        return false;
+      }
+#ifdef SO_REUSEPORT
+      ::setsockopt(fd_, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
     }
     if (allow_broadcast) {
       int broadcast = 1;
@@ -784,7 +792,7 @@ struct Session::Impl {
     }
     const uint16_t beat_port = replay_mode_ ? 0 : kBeatPort;
     const uint16_t status_port = replay_mode_ ? 0 : kStatusPort;
-    if (!beat_socket_.Open(beat_port, config_.bind_address, true)) {
+    if (!beat_socket_.Open(beat_port, config_.bind_address, true, config_.share_ports)) {
       start_error_ = beat_socket_.last_error();
       LogError(start_error_, &config_);
       running_ = false;
@@ -792,7 +800,7 @@ struct Session::Impl {
       replay_stream_.close();
       return false;
     }
-    if (!status_socket_.Open(status_port, config_.bind_address, true)) {
+    if (!status_socket_.Open(status_port, config_.bind_address, true, config_.share_ports)) {
       start_error_ = status_socket_.last_error();
       LogError(start_error_, &config_);
       beat_socket_.Close();
@@ -802,7 +810,7 @@ struct Session::Impl {
       return false;
     }
     if (!replay_mode_) {
-      if (!device_socket_.Open(kAnnouncePort, config_.bind_address, true)) {
+      if (!device_socket_.Open(kAnnouncePort, config_.bind_address, true, config_.share_ports)) {
         start_error_ = device_socket_.last_error();
         LogError(start_error_, &config_);
         status_socket_.Close();
@@ -813,7 +821,7 @@ struct Session::Impl {
         return false;
       }
     }
-    if (!announce_socket_.Open(0, config_.bind_address, true)) {
+    if (!announce_socket_.Open(0, config_.bind_address, true, false)) {
       start_error_ = announce_socket_.last_error();
       LogError(start_error_, &config_);
       device_socket_.Close();

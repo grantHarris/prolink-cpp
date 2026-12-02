@@ -56,3 +56,24 @@ TEST(ListenSafetyTest, ASyncCommandToAPlayerWithNoKnownAddressIsNotBroadcast) {
 }
 
 }  // namespace
+
+namespace {
+
+// With share_ports off, a second session on this host must fail to start instead of silently
+// taking a share of the players' unicast status packets. Linux lets two UDP sockets bind one port
+// when both set SO_REUSEADDR, so that option must follow share_ports too.
+TEST(ListenSafetyTest, ASecondSessionCannotShareThePorts) {
+  prolink::Config config;
+  config.send_beats = config.send_status = config.send_announces = false;  // send nothing
+  config.log_callback = [](const std::string&) {};
+  prolink::Session first{config};
+  if (!first.Start()) {
+    GTEST_SKIP() << "ports 50000-50002 are in use on this host: " << first.GetLastError();
+  }
+  prolink::Session second{config};
+  EXPECT_FALSE(second.Start());
+  second.Stop();
+  first.Stop();
+}
+
+}  // namespace

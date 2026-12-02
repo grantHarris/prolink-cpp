@@ -241,6 +241,11 @@ struct Config {
   /// How often to check for device expiry.
   std::chrono::milliseconds device_prune_interval{1000};
 
+  /// Share ports 50000-50002 with other apps on this host (SO_REUSEADDR and SO_REUSEPORT). Off by
+  /// default, so a second app fails to start instead of silently sharing: with a shared port the
+  /// OS gives each unicast status packet to only one of the apps.
+  bool share_ports = false;
+
   /**
    * Validate configuration values.
    *

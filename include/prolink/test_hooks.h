@@ -110,6 +110,9 @@ bool IsLocalMaster(Session& session);
 // The status packet the session would send now (it sends nothing).
 std::vector<uint8_t> SessionStatusPacket(Session& session);
 
+// The keep-alive packet the session would send now (it sends nothing).
+std::vector<uint8_t> SessionKeepAlivePacket(Session& session);
+
 }  // namespace test
 #endif
 

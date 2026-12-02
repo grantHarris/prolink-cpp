@@ -54,7 +54,8 @@ constexpr size_t kOffsetStatusBeatWithinBar = 0xa6;
 constexpr size_t kOffsetStatusMasterHandoff = 0x9f;
 
 constexpr size_t kOffsetKeepAliveDeviceNumber = 0x24;
-constexpr size_t kOffsetKeepAliveDeviceType = 0x25;
+constexpr size_t kOffsetKeepAliveLength = 0x22;
+constexpr size_t kOffsetKeepAliveDeviceType = 0x34;
 constexpr size_t kOffsetKeepAliveMac = 0x26;
 constexpr size_t kOffsetKeepAliveIp = 0x2c;
 
@@ -206,40 +207,47 @@ std::vector<uint8_t> BuildPacket(PacketType type,
   return packet;
 }
 
-// Build a keep-alive/announce packet for port 50000 broadcast.
-std::vector<uint8_t> BuildAnnouncePacket(const Config& config) {
+// Build a keep-alive packet for port 50000, in the CDJ-3000-compatible layout:
+//   0x20 01 02, 0x22 length 0x0036, 0x24 device number, 0x25 01, 0x26 MAC, 0x2c IP,
+//   0x30 devices seen (this one included), 0x34 device type, 0x35 0x64.
+// 0x25 is 02 only on the first device on the network. A wrong 0x35 can make a CDJ-3000 set to
+// player 5 or 6 drop off the network.
+std::vector<uint8_t> BuildKeepAlive(uint8_t device_number, uint8_t device_type,
+                                    const std::string& device_name,
+                                    const std::array<uint8_t, 6>& mac_address,
+                                    const std::string& ip_address, uint8_t devices_seen) {
   std::array<uint8_t, 4> ip_bytes{};
-  if (!config.device_ip.empty()) {
+  if (!ip_address.empty()) {
     in_addr addr{};
-    if (inet_pton(AF_INET, config.device_ip.c_str(), &addr) == 1) {
+    if (inet_pton(AF_INET, ip_address.c_str(), &addr) == 1) {
       std::memcpy(ip_bytes.data(), &addr, ip_bytes.size());
     }
   }
 
   std::array<uint8_t, kDeviceNameLength> name_bytes{};
-  const size_t copy_len = std::min(config.device_name.size(), name_bytes.size());
-  std::memcpy(name_bytes.data(), config.device_name.data(), copy_len);
+  const size_t copy_len = std::min(device_name.size(), name_bytes.size());
+  std::memcpy(name_bytes.data(), device_name.data(), copy_len);
 
   std::vector<uint8_t> packet;
-  packet.reserve(0x36);
+  packet.reserve(kKeepAlivePacketSize);
   packet.insert(packet.end(), kProlinkHeader, kProlinkHeader + kHeaderSize);
-  packet.push_back(0x06);
+  packet.push_back(static_cast<uint8_t>(PacketType::kDeviceKeepAlive));
   packet.push_back(0x00);
   packet.insert(packet.end(), name_bytes.begin(), name_bytes.end());
   packet.push_back(0x01);
   packet.push_back(0x02);
   packet.push_back(0x00);
-  packet.push_back(0x36);
-  packet.push_back(config.device_number);
-  packet.push_back(config.device_type);
-  packet.insert(packet.end(), config.mac_address.begin(), config.mac_address.end());
-  packet.insert(packet.end(), ip_bytes.begin(), ip_bytes.end());
+  packet.push_back(static_cast<uint8_t>(kKeepAlivePacketSize));
+  packet.push_back(device_number);
   packet.push_back(0x01);
+  packet.insert(packet.end(), mac_address.begin(), mac_address.end());
+  packet.insert(packet.end(), ip_bytes.begin(), ip_bytes.end());
+  packet.push_back(devices_seen);
   packet.push_back(0x00);
   packet.push_back(0x00);
   packet.push_back(0x00);
-  packet.push_back(config.device_type);
-  packet.push_back(0x00);
+  packet.push_back(device_type);
+  packet.push_back(0x64);
   return packet;
 }
 
@@ -644,6 +652,10 @@ bool ParseKeepAlive(const uint8_t* data, size_t length, KeepAliveInfo* out) {
   if (data[kPacketTypeOffset] != static_cast<uint8_t>(PacketType::kDeviceKeepAlive)) {
     return false;
   }
+  // Other type 06 packets (a media slot response) have another length.
+  if (ReadBe16(data, kOffsetKeepAliveLength) != kKeepAlivePacketSize) {
+    return false;
+  }
   out->device_name = ParseDeviceName(data, length);
   if (out->device_name.empty()) {
     out->device_name = ParseDeviceNameAt(data, length, kDeviceNameOffset + 1);
@@ -809,6 +821,7 @@ struct Session::Impl {
                                        const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
   friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
+  friend std::vector<uint8_t> test::SessionKeepAlivePacket(Session& session);
 #endif
 
   explicit Impl(Config config)
@@ -1546,13 +1559,27 @@ struct Session::Impl {
   // Periodically broadcast keep-alive packets on port 50000.
   // Also sends unicast announces to each known device (helps on iOS
   // where broadcast sends may be blocked).
+  // The keep-alive for now: it counts the active devices this session has seen.
+  std::vector<uint8_t> BuildKeepAliveInternal() {
+    size_t active = 0;
+    {
+      std::lock_guard<std::mutex> lock(devices_mutex_);
+      for (const auto& entry : devices_) {
+        if (entry.second.active) ++active;
+      }
+    }
+    const auto devices_seen = static_cast<uint8_t>(std::min<size_t>(1 + active, 0xff));
+    return BuildKeepAlive(config_.device_number, config_.device_type, config_.device_name,
+                          config_.mac_address, config_.device_ip, devices_seen);
+  }
+
   void AnnounceLoop() {
     if (config_.device_ip.empty()) {
       return;
     }
-    const auto packet = BuildAnnouncePacket(config_);
     const auto broadcast_addr = MakeSockaddr(config_.announce_address, kAnnouncePort);
     while (running_) {
+      const auto packet = BuildKeepAliveInternal();
       // Try broadcast first
       const ssize_t result = announce_socket_.SendTo(packet, broadcast_addr);
       RecordSendResult("announce", result, packet.size());
@@ -2288,39 +2315,7 @@ std::vector<uint8_t> BuildKeepAlivePacket(uint8_t device_number,
                                           const std::string& device_name,
                                           const std::array<uint8_t, 6>& mac_address,
                                           const std::string& ip_address) {
-  std::array<uint8_t, 4> ip_bytes{};
-  if (!ip_address.empty()) {
-    in_addr addr{};
-    if (inet_pton(AF_INET, ip_address.c_str(), &addr) == 1) {
-      std::memcpy(ip_bytes.data(), &addr, ip_bytes.size());
-    }
-  }
-
-  std::array<uint8_t, kDeviceNameLength> name_bytes{};
-  const size_t copy_len = std::min(device_name.size(), name_bytes.size());
-  std::memcpy(name_bytes.data(), device_name.data(), copy_len);
-
-  std::vector<uint8_t> packet;
-  packet.reserve(kKeepAlivePacketSize);
-  packet.insert(packet.end(), kProlinkHeader, kProlinkHeader + kHeaderSize);
-  packet.push_back(static_cast<uint8_t>(PacketType::kDeviceKeepAlive));
-  packet.push_back(0x00);
-  packet.insert(packet.end(), name_bytes.begin(), name_bytes.end());
-  packet.push_back(0x01);
-  packet.push_back(0x02);
-  packet.push_back(0x00);
-  packet.push_back(static_cast<uint8_t>(kKeepAlivePacketSize));
-  packet.push_back(device_number);
-  packet.push_back(device_type);
-  packet.insert(packet.end(), mac_address.begin(), mac_address.end());
-  packet.insert(packet.end(), ip_bytes.begin(), ip_bytes.end());
-  packet.push_back(0x01);
-  packet.push_back(0x00);
-  packet.push_back(0x00);
-  packet.push_back(0x00);
-  packet.push_back(device_type);
-  packet.push_back(0x00);
-  return packet;
+  return BuildKeepAlive(device_number, device_type, device_name, mac_address, ip_address, 1);
 }
 
 bool ParseBeatPacket(const std::vector<uint8_t>& data, BeatInfo* out) {
@@ -2399,6 +2394,10 @@ bool IsLocalMaster(Session& session) {
 
 std::vector<uint8_t> SessionStatusPacket(Session& session) {
   return session.impl_->BuildStatusPacketInternal();
+}
+
+std::vector<uint8_t> SessionKeepAlivePacket(Session& session) {
+  return session.impl_->BuildKeepAliveInternal();
 }
 
 }  // namespace test

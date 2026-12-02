@@ -173,3 +173,65 @@ TEST(PacketLayoutTest, TheStatusTestBuilderHasTheSameLayout) {
                                                          prolink::kNeutralPitch, 10, 2, false,
                                                          true, true, 0xff));
 }
+
+// A CDJ-3000-compatible keep-alive. 0x25 is 01 (02 only for the first device on the network),
+// 0x30 counts the devices seen including this one, 0x34 is the device type, 0x35 is 0x64. A
+// CDJ-3000 set to player 5 or 6 can drop off the network when 0x35 is wrong.
+TEST(PacketLayoutTest, TheSentKeepAliveHasACdj3000Layout) {
+  prolink::Config config;
+  config.device_number = 5;
+  config.device_type = 0x01;
+  config.device_ip = "192.168.0.50";
+  prolink::Session session{config};
+  auto p = prolink::test::SessionKeepAlivePacket(session);
+  ASSERT_EQ(p.size(), 0x36u);
+  EXPECT_EQ(p[0x0a], 0x06);
+  EXPECT_EQ(Be(p, 0x20, 2), 0x0102u);
+  EXPECT_EQ(Be(p, 0x22, 2), 0x0036u);
+  EXPECT_EQ(p[0x24], 5);
+  EXPECT_EQ(p[0x25], 0x01);
+  EXPECT_EQ(Be(p, 0x2c, 4), 0xc0a80032u);
+  EXPECT_EQ(p[0x30], 1);  // only this device
+  EXPECT_EQ(p[0x34], 0x01);
+  EXPECT_EQ(p[0x35], 0x64);
+
+  const std::array<uint8_t, 6> mac = {1, 2, 3, 4, 5, 6};
+  prolink::test::InjectKeepAlive(session, 2, 0x01, "CDJ-3000", "192.168.0.2", mac);
+  prolink::test::InjectKeepAlive(session, 33, 0x03, "DJM-900NXS2", "192.168.0.33", mac);
+  p = prolink::test::SessionKeepAlivePacket(session);
+  ASSERT_EQ(p.size(), 0x36u);
+  EXPECT_EQ(p[0x30], 3);
+}
+
+TEST(PacketLayoutTest, TheKeepAliveTestBuilderHasTheSameLayout) {
+  const std::array<uint8_t, 6> mac = {1, 2, 3, 4, 5, 6};
+  const auto p = prolink::test::BuildKeepAlivePacket(3, 0x03, "DJM", mac, "192.168.0.3");
+  ASSERT_EQ(p.size(), 0x36u);
+  EXPECT_EQ(Be(p, 0x22, 2), 0x0036u);
+  EXPECT_EQ(p[0x25], 0x01);
+  EXPECT_EQ(p[0x34], 0x03);
+  EXPECT_EQ(p[0x35], 0x64);
+}
+
+// The device type is byte 0x34. Byte 0x25 says whether the device was the first on the network.
+TEST(PacketParsingKeepAlive, TheDeviceTypeComesFromByte0x34) {
+  const std::array<uint8_t, 6> mac = {1, 2, 3, 4, 5, 6};
+  auto p = prolink::test::BuildKeepAlivePacket(2, 0x01, "CDJ-3000", mac, "192.168.0.2");
+  p[0x25] = 0x02;  // the first device on the network
+  prolink::DeviceInfo info;
+  ASSERT_TRUE(prolink::test::ParseKeepAlivePacket(p, &info));
+  EXPECT_EQ(info.device_type, 0x01);
+  p[0x34] = 0x03;
+  ASSERT_TRUE(prolink::test::ParseKeepAlivePacket(p, &info));
+  EXPECT_EQ(info.device_type, 0x03);
+}
+
+// A type 06 packet with another length (a media slot response is also type 06) is not a
+// keep-alive: reading it as one gives a device with a junk address.
+TEST(PacketParsingKeepAlive, ATypeSixPacketOfAnotherLengthIsNotAKeepAlive) {
+  const std::array<uint8_t, 6> mac = {1, 2, 3, 4, 5, 6};
+  auto p = prolink::test::BuildKeepAlivePacket(2, 0x01, "CDJ-3000", mac, "192.168.0.2");
+  p[0x23] = 0x9c;
+  prolink::DeviceInfo info;
+  EXPECT_FALSE(prolink::test::ParseKeepAlivePacket(p, &info));
+}

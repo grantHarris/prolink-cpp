@@ -33,6 +33,7 @@ void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
                         const std::string& from_ip, uint16_t port);
 bool IsLocalMaster(Session& session);
 std::vector<uint8_t> SessionStatusPacket(Session& session);
+std::vector<uint8_t> SessionKeepAlivePacket(Session& session);
 }  // namespace test
 #endif
 
@@ -76,7 +77,7 @@ enum class SyncCommand : uint8_t {
 struct DeviceInfo {
   /// Player/device number reported in keep-alive.
   uint8_t device_number = 0;
-  /// Device type byte reported in keep-alive (raw value).
+  /// Device type: keep-alive byte 0x34 (0x01 CDJ, 0x03 mixer, 0x04 rekordbox; raw value).
   uint8_t device_type = 0;
   /// Device name field (trimmed ASCII).
   std::string device_name;
@@ -350,6 +351,7 @@ class Session {
                                        const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
   friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
+  friend std::vector<uint8_t> test::SessionKeepAlivePacket(Session& session);
 #endif
 };
 

@@ -644,6 +644,15 @@ std::vector<uint8_t> QueryArt(const std::string& device_ip, uint8_t device_numbe
 
 // ---------- Public API ----------
 
+std::optional<uint8_t> QueryNumber(const std::vector<DeviceInfo>& devices) {
+  for (uint8_t n = 1; n <= 6; ++n) {
+    bool used = false;
+    for (const auto& d : devices) used = used || d.device_number == n;
+    if (!used) return n;
+  }
+  return std::nullopt;
+}
+
 std::optional<TrackMetadata> QueryTrackMetadata(const std::string& device_ip,
                                                 uint8_t device_number, uint32_t track_id,
                                                 uint8_t track_slot, uint8_t track_type,

@@ -236,8 +236,9 @@ struct Config {
   /// Maximum number of handoff retries before giving up (includes first request).
   int master_request_max_retries = 3;
 
-  /// Device timeout for discovery pruning.
-  std::chrono::milliseconds device_timeout{4000};
+  /// Device timeout for discovery pruning. Players and the DJM-900NXS2 send a keep-alive about
+  /// every 2 s; at 4 s a DJM-900NXS2 dropped out over Wi-Fi.
+  std::chrono::milliseconds device_timeout{10000};
   /// How often to check for device expiry.
   std::chrono::milliseconds device_prune_interval{1000};
 

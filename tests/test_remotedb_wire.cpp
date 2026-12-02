@@ -1,5 +1,6 @@
 // Tests for the remotedb wire parser, fed from byte buffers instead of a socket.
 #include "../src/remotedb_wire.h"
+#include "prolink/remotedb.h"
 
 #include <gtest/gtest.h>
 
@@ -180,3 +181,20 @@ TEST(RemoteDbWire, AMenuWithNoItemsBeforeTheEndFails) {
 
 }  // namespace
 }  // namespace prolink::detail
+
+// Players answer a query only from numbers 1-6 (tested on two CDJ-3000s), so a listener
+// queries as a free one, and skips the query when 1-6 are all taken.
+TEST(QueryNumber, TheLowestFreePlayerNumber) {
+  auto with = [](std::initializer_list<uint8_t> numbers) {
+    std::vector<prolink::DeviceInfo> devices;
+    for (auto n : numbers) {
+      devices.emplace_back();
+      devices.back().device_number = n;
+    }
+    return prolink::QueryNumber(devices);
+  };
+  EXPECT_EQ(with({}), 1);
+  EXPECT_EQ(with({1, 3, 33}), 2);
+  EXPECT_EQ(with({1, 2, 3, 4, 7}), 5);
+  EXPECT_EQ(with({1, 2, 3, 4, 5, 6}), std::nullopt);
+}

@@ -52,7 +52,7 @@ TEST(ConfigTest, DefaultsMatchExpected) {
   EXPECT_EQ(config.status_interval_ms, 200);
   EXPECT_EQ(config.announce_interval_ms, 1500);
   EXPECT_EQ(config.beats_per_bar, 4);
-  EXPECT_EQ(config.device_timeout.count(), 4000);
+  EXPECT_EQ(config.device_timeout.count(), 10000);
   EXPECT_EQ(config.device_prune_interval.count(), 1000);
   EXPECT_EQ(config.master_request_retry_interval.count(), 1000);
   EXPECT_EQ(config.master_request_timeout.count(), 5000);

@@ -179,6 +179,50 @@ TEST(RemoteDbWire, AMenuWithNoItemsBeforeTheEndFails) {
   EXPECT_FALSE(ReadMetadataMenu(src, 3, &metadata, &error));
 }
 
+std::vector<uint8_t> Cat(std::initializer_list<std::vector<uint8_t>> parts) {
+  std::vector<uint8_t> out;
+  for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
+  return out;
+}
+
+TEST(RemoteDbWire, AMenuEndsWithItsFooter) {
+  BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), MenuItem(0x07, "Aphex Twin"),
+                        BuildMessage(2, 0x4201, {})}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 2, &metadata, &error)) << error;
+  EXPECT_EQ(metadata.title, "Windowlicker");
+  EXPECT_EQ(metadata.artist, "Aphex Twin");
+}
+
+// The reply announced one item: a second one is not read as an item (it would replace the title).
+TEST(RemoteDbWire, AMenuItemBeyondTheAnnouncedCountIsRefused) {
+  BufferSource src(Cat({MenuItem(0x04, "Real title"), MenuItem(0x04, "Injected title"),
+                        BuildMessage(2, 0x4201, {})}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_FALSE(ReadMetadataMenu(src, 1, &metadata, &error));
+  EXPECT_NE(metadata.title, "Injected title");
+  EXPECT_NE(error.find("more items than the 1 announced"), std::string::npos) << error;
+}
+
+TEST(RemoteDbWire, AMessageOtherThanTheFooterAfterTheItemsIsRefused) {
+  BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), BuildMessage(2, 0x4000, {})}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_FALSE(ReadMetadataMenu(src, 1, &metadata, &error));
+  EXPECT_NE(error.find("footer"), std::string::npos) << error;
+}
+
+// Every announced item arrived, then the connection ended before the footer: keep the items.
+TEST(RemoteDbWire, KeepsAllTheItemsWhenTheFooterDoesNotArrive) {
+  BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), MenuItem(0x07, "Aphex Twin")}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 2, &metadata, &error)) << error;
+  EXPECT_EQ(metadata.title, "Windowlicker");
+}
+
 }  // namespace
 }  // namespace prolink::detail
 

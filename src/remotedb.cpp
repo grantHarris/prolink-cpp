@@ -334,9 +334,15 @@ bool ReadMetadataMenu(ByteSource& src, uint32_t available, TrackMetadata* out, s
   for (uint32_t i = 0; i <= available; ++i) {  // the items, then the footer
     if (!ReadMessage(src, &msg, error)) break;  // keep what we have
     if (msg.type == kMenuFooter) break;
+    if (i == available) {
+      *error = msg.type == kMenuItem
+                   ? "more items than the " + std::to_string(available) + " announced"
+                   : "the menu did not end with a footer";
+      return false;
+    }
     if (msg.type != kMenuItem) {
       *error = "unexpected message in the menu";
-      break;
+      return false;
     }
     // Menu item: [1] main id, [3] label, [6] item type, [8] artwork id.
     if (msg.args.size() < 12) continue;

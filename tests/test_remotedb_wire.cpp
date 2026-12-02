@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace prolink::detail {
 namespace {
@@ -207,6 +208,22 @@ TEST(RemoteDbWire, ChoosesTheMetadataRequestByTrackType) {
   EXPECT_FALSE(MetadataRequestFor(0, 0));       // no track
   EXPECT_FALSE(MetadataRequestFor(9, 1));       // Beatport LINK stream: no dbserver data
   EXPECT_FALSE(MetadataRequestFor(14, 1));
+}
+
+TEST(RemoteDbWire, ATimeoutOfZeroOrLessMeansTheDefault) {
+  EXPECT_EQ(WaitLimitMs(0), 10000);
+  EXPECT_EQ(WaitLimitMs(-1), 10000);
+  EXPECT_EQ(WaitLimitMs(std::numeric_limits<int>::min()), 10000);
+  EXPECT_EQ(WaitLimitMs(1), 1);
+  EXPECT_EQ(WaitLimitMs(400), 400);
+}
+
+TEST(RemoteDbWire, AFailedNoSigPipeOptionIsReported) {
+#ifdef SO_NOSIGPIPE
+  EXPECT_FALSE(ConfigureNoSigPipe(-1));
+#else
+  GTEST_SKIP() << "no SO_NOSIGPIPE here: sends use MSG_NOSIGNAL";
+#endif
 }
 
 TEST(RemoteDbWire, ASendToAClosedPeerFailsWithoutSigpipe) {

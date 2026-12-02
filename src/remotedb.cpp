@@ -333,12 +333,15 @@ std::optional<uint16_t> MetadataRequestFor(uint8_t track_slot, uint8_t track_typ
   return std::nullopt;
 }
 
-void ConfigureNoSigPipe(int fd) {
+int WaitLimitMs(int timeout_ms) { return timeout_ms > 0 ? timeout_ms : kDefaultTimeoutMs; }
+
+bool ConfigureNoSigPipe(int fd) {
 #ifdef SO_NOSIGPIPE
   int on = 1;
-  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+  return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0;
 #else
   (void)fd;  // Linux: SendAll passes MSG_NOSIGNAL instead
+  return true;
 #endif
 }
 
@@ -464,17 +467,18 @@ int OpenTcpSocket() {
 
 using Clock = std::chrono::steady_clock;
 
-// One query's limits: a deadline for the whole query and a limit for each wait.
+// One query's limits: a deadline for the whole query and a limit for each wait. Made once at the
+// start of each query, so the options' values of 0 or less are read in one place.
 struct Limits {
   Clock::time_point deadline = Clock::time_point::max();
-  int step_ms = 10000;
+  int step_ms = detail::kDefaultTimeoutMs;
 
   static Limits From(const RemoteDbOptions& o) {
     Limits l;
     if (o.total_timeout_ms > 0) {
       l.deadline = Clock::now() + std::chrono::milliseconds(o.total_timeout_ms);
     }
-    l.step_ms = o.timeout_ms;
+    l.step_ms = detail::WaitLimitMs(o.timeout_ms);
     return l;
   }
 };
@@ -497,7 +501,7 @@ class TcpSocket : public detail::ByteSource {
     }
     fd_ = OpenTcpSocket();
     if (fd_ < 0) return Fail("socket", error);
-    detail::ConfigureNoSigPipe(fd_);
+    if (!detail::ConfigureNoSigPipe(fd_)) return Fail("setsockopt", error);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;

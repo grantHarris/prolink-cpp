@@ -23,8 +23,8 @@ struct RemoteDbOptions {
   /// Gets one line for each failed query, with the reason. Never called on success.
   std::function<void(const std::string&)> log;
   /// Limit for each connect and each wait for data, in milliseconds. CDJs can be slow to render
-  /// menus. A player that sends a little data before each limit ends is not stopped by it; use
-  /// total_timeout_ms for that.
+  /// menus. 0 or less: the default, 10000. A player that sends a little data before each limit
+  /// ends is not stopped by it; use total_timeout_ms for that.
   int timeout_ms = 10000;
   /// One limit for the whole query, from port discovery to the last byte, in milliseconds.
   /// 0 or less: no overall limit, so a player that keeps sending a little data can hold the query

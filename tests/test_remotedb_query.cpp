@@ -434,5 +434,18 @@ TEST(RemoteDbQuery, ANegativeTotalIsNoOverallLimit) {
   EXPECT_TRUE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, o)) << log;
 }
 
+// timeout_ms of 0 or less is the default, 10000 ms: not "no time at all", and not "no limit".
+TEST(RemoteDbQuery, ATimeoutOfZeroOrLessStillReadsAHealthyPlayer) {
+  for (int timeout_ms : {0, -1}) {
+    FakePlayer player(Player());
+    SKIP_UNLESS_LISTENING(player);
+    std::string log;
+    auto o = Options(&log);
+    o.timeout_ms = timeout_ms;
+    EXPECT_TRUE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, o)) << "timeout_ms " << timeout_ms
+                                                                 << ": " << log;
+  }
+}
+
 }  // namespace
 }  // namespace prolink

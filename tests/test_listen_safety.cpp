@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -156,10 +157,14 @@ TEST(ListenSafetyTest, AReplaySendsNoCommands) {
   const auto path = WriteCapture(
       "prolink_replay_command.bin",
       prolink::test::BuildKeepAlivePacket(2, 1, "CDJ-3000", {1, 2, 3, 4, 5, 6}, "127.0.0.1"));
+  std::mutex log_mutex;  // the replay thread logs too
   std::vector<std::string> log;
   prolink::Config config;
   config.replay_file = path;
-  config.log_callback = [&](const std::string& line) { log.push_back(line); };
+  config.log_callback = [&](const std::string& line) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    log.push_back(line);
+  };
   prolink::Session session{config};
   ASSERT_TRUE(session.Start());
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -170,6 +175,7 @@ TEST(ListenSafetyTest, AReplaySendsNoCommands) {
   const auto metrics = session.GetMetrics();
   EXPECT_EQ(metrics.packets_sent, 0u);
   EXPECT_EQ(metrics.send_errors, 0u);
+  std::lock_guard<std::mutex> lock(log_mutex);
   bool said_why = false;
   for (const auto& line : log) said_why |= line.find("replay") != std::string::npos &&
                                            line.find("not sent") != std::string::npos;

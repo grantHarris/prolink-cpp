@@ -394,6 +394,22 @@ constexpr uint32_t kNoResults = 0xffffffff;
 // A metadata menu has about a dozen items; more than this is a reply we do not understand.
 constexpr uint32_t kMaxMetadataItems = 64;
 
+// A TCP socket that a child process does not inherit: a process that the host starts during a
+// query would keep the player's dbserver session open. -1 with errno on failure.
+int OpenTcpSocket() {
+#ifdef SOCK_CLOEXEC
+  return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+    const int err = errno;
+    ::close(fd);
+    errno = err;
+    return -1;
+  }
+  return fd;
+#endif
+}
 
 class TcpSocket : public detail::ByteSource {
  public:
@@ -405,7 +421,7 @@ class TcpSocket : public detail::ByteSource {
   // On failure returns false and says why in `error`.
   bool Connect(const std::string& ip, uint16_t port, std::string* error) {
     Close();
-    fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    fd_ = OpenTcpSocket();
     if (fd_ < 0) return Fail("socket", error);
     detail::ConfigureNoSigPipe(fd_);
 

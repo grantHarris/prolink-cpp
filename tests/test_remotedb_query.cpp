@@ -100,7 +100,7 @@ class FakePlayer {
     if (config_.port_reply == 0) config_.port_reply = db_port_;
     thread_ = std::thread([this] { Run(); });
   }
-  explicit FakePlayer(Respond respond) : FakePlayer(PlayerConfig{std::move(respond)}) {}
+  explicit FakePlayer(Respond respond) : FakePlayer(Config(std::move(respond))) {}
   FakePlayer(const FakePlayer&) = delete;
   FakePlayer& operator=(const FakePlayer&) = delete;
   ~FakePlayer() {
@@ -112,6 +112,11 @@ class FakePlayer {
     if (thread_.joinable()) thread_.join();
     if (discovery_fd_ >= 0) ::close(discovery_fd_);
     if (db_fd_ >= 0) ::close(db_fd_);
+  }
+  static PlayerConfig Config(Respond respond) {
+    PlayerConfig config;
+    config.respond = std::move(respond);
+    return config;
   }
   // False when 127.0.0.1:12523 is in use: the test skips.
   bool ok() const { return discovery_fd_ >= 0 && db_fd_ >= 0; }
@@ -141,7 +146,8 @@ class FakePlayer {
     if (config_.trickle_ms <= 0) return detail::SendAll(c, out.data(), out.size());
     for (uint8_t b : out) {
       if (stop_ || !detail::SendAll(c, &b, 1)) return false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(config_.trickle_ms));  // fixed-sleep: the trickle is the test
+      // fixed-sleep: the slow sending is what the test is about
+      std::this_thread::sleep_for(std::chrono::milliseconds(config_.trickle_ms));
     }
     return true;
   }
@@ -167,9 +173,8 @@ class FakePlayer {
     if (c < 0) return;
     FdSource src(c);
     uint8_t greeting[5];
-    if (!src.ReadExact(greeting, 5) || !SendReply(c, std::vector<uint8_t>(greeting, greeting + 5))) {
-      return;
-    }
+    if (!src.ReadExact(greeting, 5)) return;
+    if (!SendReply(c, std::vector<uint8_t>(greeting, greeting + 5))) return;
     while (!stop_) {
       pollfd p{c, POLLIN, 0};
       if (::poll(&p, 1, 50) <= 0) continue;

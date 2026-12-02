@@ -524,7 +524,9 @@ class TcpSocket : public detail::ByteSource {
       }
       int err = 0;
       socklen_t errlen = sizeof(err);
-      if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &errlen) != 0) return Fail("getsockopt", error);
+      if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &errlen) != 0) {
+        return Fail("getsockopt", error);
+      }
       if (err != 0) {
         errno = err;
         return Fail("connect", error);
@@ -597,10 +599,11 @@ class TcpSocket : public detail::ByteSource {
         wait_error_ = "timed out";
         return false;
       }
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+      const long long left =
+          std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count() + 1;
       pollfd pfd{fd_, events, 0};
-      const int rc = ::poll(&pfd, 1,
-                            static_cast<int>(std::min<long long>(left + 1, std::numeric_limits<int>::max())));
+      const int rc =
+          ::poll(&pfd, 1, static_cast<int>(std::min<long long>(left, std::numeric_limits<int>::max())));
       if (rc > 0) return true;
       if (rc < 0 && errno != EINTR) {
         wait_error_ = std::string("poll: ") + std::strerror(errno);

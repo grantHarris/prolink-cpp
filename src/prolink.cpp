@@ -368,6 +368,18 @@ class BeatClock {
     anchor_time_ = when;
   }
 
+  // A beat starts at `when`, but its bar position is unknown: count on from the beat nearest to
+  // `when`, so the phase follows the sender and the bar count keeps going.
+  void AlignToBeat(std::chrono::steady_clock::time_point when) {
+    const double interval_ms = 60000.0 / tempo_bpm_;
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(when - anchor_time_).count();
+    if (playing_ && elapsed_ms > 0) {
+      anchor_beat_ += static_cast<uint32_t>(std::lround(elapsed_ms / interval_ms));
+    }
+    anchor_time_ = when;
+  }
+
   BeatSnapshot Snapshot(std::chrono::steady_clock::time_point now) const {
     BeatSnapshot snapshot;
     snapshot.tempo_bpm = tempo_bpm_;
@@ -1257,8 +1269,11 @@ struct Session::Impl {
         master_beat_number_ += 1;
         clock_.AlignToBeatNumber(master_beat_number_, info.beat_within_bar, now);
         last_sent_beat_ = 0;
-      } else if (info.beat_within_bar != 0) {  // 0: the master does not know its bar position
+      } else if (info.beat_within_bar != 0) {
         clock_.AlignToBeatWithinBar(info.beat_within_bar, now);
+        last_sent_beat_ = 0;
+      } else {  // the master does not know its bar position: follow its phase only
+        clock_.AlignToBeat(now);
         last_sent_beat_ = 0;
       }
     }
@@ -2001,6 +2016,10 @@ void BeatClockTester::AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar,
 void BeatClockTester::AlignToBeatWithinBar(uint8_t beat_within_bar,
                                            std::chrono::steady_clock::time_point when) {
   impl_->clock.AlignToBeatWithinBar(beat_within_bar, when);
+}
+
+void BeatClockTester::AlignToBeat(std::chrono::steady_clock::time_point when) {
+  impl_->clock.AlignToBeat(when);
 }
 
 BeatClockSnapshot BeatClockTester::Snapshot(std::chrono::steady_clock::time_point now) const {

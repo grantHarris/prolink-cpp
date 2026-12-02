@@ -37,6 +37,7 @@ class BeatClockTester {
                          std::chrono::steady_clock::time_point when);
   void AlignToBeatWithinBar(uint8_t beat_within_bar,
                             std::chrono::steady_clock::time_point when);
+  void AlignToBeat(std::chrono::steady_clock::time_point when);
   BeatClockSnapshot Snapshot(std::chrono::steady_clock::time_point now) const;
 
  private:

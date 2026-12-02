@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,6 +55,65 @@ TEST(MasterTest, AMasterThatSaysItIsNotMasterIsNoLongerTheMaster) {
   EXPECT_TRUE(prolink::test::IsLocalMaster(session));
 }
 
+
+// A mixer status (type 0x29 on port 50002), as the published protocol analysis gives it: flags at
+// 0x27 (0xf0 master, 0xd0 not), BPM * 100 at 0x2e, handoff target at 0x36. The packet is 0x38 bytes.
+std::vector<uint8_t> MixerStatus(uint8_t device, bool is_master, uint8_t handoff_to = 0xff) {
+  std::vector<uint8_t> p(0x38, 0);
+  const uint8_t magic[] = {0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c};
+  std::copy(std::begin(magic), std::end(magic), p.begin());
+  p[0x0a] = 0x29;
+  const std::string name = "DJM-900NXS2";
+  std::copy(name.begin(), name.end(), p.begin() + 0x0b);
+  p[0x21] = device;
+  p[0x27] = is_master ? 0xf0 : 0xd0;
+  p[0x2e] = 12800 >> 8;  // 128.00 BPM
+  p[0x2f] = 12800 & 0xff;
+  p[0x36] = handoff_to;
+  return p;
+}
+
+void InjectStatus(prolink::Session& session, const std::vector<uint8_t>& packet) {
+  prolink::test::InjectPacketOnPort(session, packet, "", prolink::kStatusPort);
+}
+
+// Player 2 hands the role to the mixer. The mixer is then the tempo master: RequestMasterRole()
+// must ask it, not take the role while the mixer has it.
+TEST(MasterTest, TheMixerAsMasterIsAskedForTheRole) {
+  prolink::Session session{Quiet()};
+  InjectStatus(session, Status(2, true, 10, 2, /*handoff_to=*/0x21));
+  InjectStatus(session, MixerStatus(0x21, true));
+  InjectStatus(session, Status(2, false, 11, 3));
+  const auto master = session.GetTempoMaster();
+  session.RequestMasterRole();
+  EXPECT_FALSE(prolink::test::IsLocalMaster(session)) << "took the role from the mixer";
+  ASSERT_TRUE(master.has_value());
+  EXPECT_EQ(master->device_number, 0x21);
+}
+
+// The mixer is master and names us at 0x36: the role is ours.
+TEST(MasterTest, AHandoffFromTheMixerMakesUsMaster) {
+  prolink::Session session{Quiet()};
+  InjectStatus(session, MixerStatus(0x21, true));
+  InjectStatus(session, MixerStatus(0x21, true, /*handoff_to=*/7));
+  EXPECT_TRUE(prolink::test::IsLocalMaster(session));
+}
+
+// We are master and hand the role to the mixer. When the mixer says it is master, our role ends,
+// so there is one master.
+TEST(MasterTest, HandingTheRoleToTheMixerEndsOurs) {
+  prolink::Config config = Quiet();
+  config.send_status = true;  // a session that sends no status has no role to hand off
+  prolink::Session session{config};  // not started: nothing is sent
+  InjectStatus(session, Status(2, true, 10, 2, /*handoff_to=*/7));
+  InjectStatus(session, Status(2, false, 11, 3));
+  ASSERT_TRUE(prolink::test::IsLocalMaster(session));
+  prolink::test::InjectPacketOnPort(
+      session, prolink::test::BuildMasterHandoffRequestPacket(0x21, "DJM-900NXS2"), "",
+      prolink::kBeatPort);
+  InjectStatus(session, MixerStatus(0x21, true));
+  EXPECT_FALSE(prolink::test::IsLocalMaster(session)) << "the mixer and the session were both master";
+}
 }  // namespace
 
 namespace {
@@ -101,6 +162,30 @@ TEST(FollowMasterTest, TheFollowerTakesTheMastersEffectiveTempo) {
   ASSERT_GE(p.size(), 0x94u);
   const double effective = Be(p, 0x92, 2) / 100.0 * Be(p, 0x8c, 4) / prolink::kNeutralPitch;
   EXPECT_NEAR(effective, 132.0, 0.05);
+}
+
+}  // namespace
+
+namespace {
+
+// With the mixer as master, follow_master takes the beat phase from the mixer's beat packets (a
+// mixer has no beat grid, so they give no bar position). At 60 BPM: the session's beat 1 starts at
+// construction; the mixer's beat comes 400 ms later and starts our beat 1 again, so 700 ms after
+// it we are still in beat 1. Without the mixer as master, we would be in beat 2.
+TEST(FollowMasterTest, TheMixerAsMasterSetsTheBeatPhase) {
+  prolink::Config config = Quiet();
+  config.follow_master = true;
+  config.playing = true;
+  config.tempo_bpm = 60.0;
+  prolink::Session session{config};
+  InjectStatus(session, MixerStatus(0x21, true));
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  InjectPacket(session,
+               prolink::test::BuildBeatPacket(0x21, "DJM-900NXS2", 6000, prolink::kNeutralPitch,
+                                              0, 1000, 4000),
+               "");
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  EXPECT_EQ(prolink::test::LocalBeatNumber(session), 1u);
 }
 
 }  // namespace

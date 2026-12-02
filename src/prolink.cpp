@@ -699,6 +699,15 @@ struct KeepAliveInfo {
 // Which port each packet type comes on. A type means different things on different ports: 0x0a on
 // 50000 is a startup hello, not a CDJ status. Port 0 (a replay, an injected packet) accepts any
 // type.
+// Mixer status: type 0x29 on port 50002, 0x38 bytes. The layout is from the published protocol
+// analysis: flags at 0x27 (bit 0x20: tempo master), BPM * 100 at 0x2e, and at 0x36 the device the
+// mixer hands the master role to (0xff: none).
+constexpr uint8_t kMixerStatusType = 0x29;
+constexpr size_t kMixerStatusSize = 0x38;
+constexpr size_t kOffsetMixerFlags = 0x27;
+constexpr size_t kOffsetMixerBpm = 0x2e;
+constexpr size_t kOffsetMixerMasterHandoff = 0x36;
+
 bool ExpectedOnPort(uint8_t type, uint16_t port) {
   switch (port) {
     case kAnnouncePort:
@@ -709,10 +718,29 @@ bool ExpectedOnPort(uint8_t type, uint16_t port) {
              type == static_cast<uint8_t>(PacketType::kMasterHandoffRequest) ||
              type == static_cast<uint8_t>(PacketType::kMasterHandoffResponse);
     case kStatusPort:
-      return type == static_cast<uint8_t>(PacketType::kCdjStatus);
+      return type == static_cast<uint8_t>(PacketType::kCdjStatus) || type == kMixerStatusType;
     default:
       return true;
   }
+}
+
+// The master role fields of a mixer status, as a tempo master record: number, name, BPM, master
+// flag and handoff target. The other fields keep their defaults (a mixer has no beat or pitch).
+bool ParseMixerStatus(const uint8_t* data, size_t length, StatusInfo* out) {
+  if (!out || length < kMixerStatusSize || !HasHeader(data, length) ||
+      data[kPacketTypeOffset] != kMixerStatusType) {
+    return false;
+  }
+  *out = StatusInfo{};
+  out->device_number = data[kOffsetDeviceNumber];
+  out->device_name = ParseDeviceName(data, length);
+  out->is_master = (data[kOffsetMixerFlags] & kStatusFlagMaster) != 0;
+  const uint16_t bpm = ReadBe16(data, kOffsetMixerBpm);
+  if (bpm != 0 && bpm != kMaxUint16) {
+    out->bpm = bpm;
+  }
+  out->master_handoff_to = data[kOffsetMixerMasterHandoff];
+  return true;
 }
 
 bool ParseKeepAlive(const uint8_t* data, size_t length, KeepAliveInfo* out) {
@@ -1379,6 +1407,16 @@ struct Session::Impl {
         HandleStatus(info);
         return;
       }
+      case kMixerStatusType: {
+        StatusInfo info;
+        if (!ParseMixerStatus(data, length, &info)) {
+          RecordParseError();
+          return;
+        }
+        UpdateDeviceSeen(info.device_number, info.device_name, addr_string);
+        HandleMixerStatus(info);
+        return;
+      }
       case static_cast<uint8_t>(PacketType::kSyncControl): {
         if (length <= kOffsetMasterHandoffAccepted ||
             length <= kOffsetDeviceNumber) {
@@ -1571,29 +1609,9 @@ struct Session::Impl {
         RecordCallbackException("StatusCallback");
       }
     }
-    bool should_request_new_master = false;
-    bool log_master_changed = false;
-    uint8_t request_target = 0;
     if (info.is_master) {
       const auto now = std::chrono::steady_clock::now();
       std::lock_guard<std::mutex> lock(state_mutex_);
-      if (requesting_master_from_ != 0 &&
-          requesting_master_from_ != info.device_number) {
-        if (info.device_number == config_.device_number) {
-          requesting_master_from_ = 0;
-          master_request_attempts_ = 0;
-          master_request_time_ = std::chrono::steady_clock::time_point{};
-          master_request_start_time_ = std::chrono::steady_clock::time_point{};
-        } else {
-          log_master_changed = true;
-          requesting_master_from_ = info.device_number;
-          master_request_attempts_ = 1;
-          master_request_time_ = now;
-          master_request_start_time_ = now;
-          request_target = info.device_number;
-          should_request_new_master = true;
-        }
-      }
       const bool new_master = master_device_number_ != info.device_number;
       master_status_ = info;
       master_device_number_ = info.device_number;
@@ -1617,36 +1635,77 @@ struct Session::Impl {
         }
       }
     }
-    // Log and send after the lock is released: a log callback may call Stop().
-    if (log_master_changed) {
-      Log("Master changed during handoff request, restarting");
-    }
-    if (!info.is_master) {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      ForgetMasterLocked(info.device_number);
-    }
-    if (should_request_new_master) {
-      SendMasterHandoffRequestInternal(request_target);
-    }
-    if (info.master_handoff_to == config_.device_number) {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      state_.master = true;
-      state_.synced = true;
-      last_sent_beat_ = 0;
-      requesting_master_from_ = 0;
-      master_request_time_ = std::chrono::steady_clock::time_point{};
-      master_request_attempts_ = 0;
-      master_request_start_time_ = std::chrono::steady_clock::time_point{};
-    }
+    ApplyMasterRole(info.device_number, info.is_master, info.master_handoff_to);
+  }
+
+  // A mixer status. The mixer can be tempo master: GetTempoMaster() then names it,
+  // RequestMasterRole() asks it, and follow_master follows its beat packets. A mixer sends no beat
+  // number and no pitch, so its status sets the master record and the role only.
+  void HandleMixerStatus(const StatusInfo& info) {
     if (info.is_master) {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      if (handoff_to_device_ != 0xff && info.device_number == handoff_to_device_) {
+      master_status_ = info;
+      master_device_number_ = info.device_number;
+      master_beat_number_ = 0;  // a mixer has no beat grid
+    }
+    ApplyMasterRole(info.device_number, info.is_master, info.master_handoff_to);
+  }
+
+  // The tempo master role, from the status of a player or of the mixer (both carry the master flag
+  // and the handoff target):
+  // - A new master during our request is asked instead.
+  // - A device that is no longer master loses its master record.
+  // - A master that names us at the handoff target hands the role to us.
+  // - The device we handed the role to ends ours when it says it is master.
+  // Call it after the master record is updated, with no lock held.
+  void ApplyMasterRole(uint8_t device, bool is_master, uint8_t handoff_to) {
+    bool should_request_new_master = false;
+    bool log_master_changed = false;
+    {
+      const auto now = std::chrono::steady_clock::now();
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (is_master && requesting_master_from_ != 0 && requesting_master_from_ != device) {
+        if (device == config_.device_number) {
+          requesting_master_from_ = 0;
+          master_request_attempts_ = 0;
+          master_request_time_ = std::chrono::steady_clock::time_point{};
+          master_request_start_time_ = std::chrono::steady_clock::time_point{};
+        } else {
+          log_master_changed = true;
+          requesting_master_from_ = device;
+          master_request_attempts_ = 1;
+          master_request_time_ = now;
+          master_request_start_time_ = now;
+          should_request_new_master = true;
+        }
+      }
+      if (!is_master) {
+        ForgetMasterLocked(device);
+      }
+      if (handoff_to == config_.device_number) {
+        state_.master = true;
+        state_.synced = true;
+        last_sent_beat_ = 0;
+        requesting_master_from_ = 0;
+        master_request_time_ = std::chrono::steady_clock::time_point{};
+        master_request_attempts_ = 0;
+        master_request_start_time_ = std::chrono::steady_clock::time_point{};
+        should_request_new_master = false;  // the role is ours: there is nothing to ask
+      }
+      if (is_master && handoff_to_device_ != 0xff && device == handoff_to_device_) {
         state_.master = false;
         handoff_to_device_ = 0xff;
         master_request_time_ = std::chrono::steady_clock::time_point{};
         master_request_attempts_ = 0;
         master_request_start_time_ = std::chrono::steady_clock::time_point{};
       }
+    }
+    // Log and send after the lock is released: a log callback may call Stop().
+    if (log_master_changed) {
+      Log("Master changed during handoff request, restarting");
+    }
+    if (should_request_new_master) {
+      SendMasterHandoffRequestInternal(device);
     }
   }
 

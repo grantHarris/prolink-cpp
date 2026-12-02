@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 namespace {
 
 constexpr uint8_t kHeader[] = {
@@ -235,3 +237,43 @@ TEST(PacketParsingKeepAlive, ATypeSixPacketOfAnotherLengthIsNotAKeepAlive) {
   prolink::DeviceInfo info;
   EXPECT_FALSE(prolink::test::ParseKeepAlivePacket(p, &info));
 }
+
+namespace {
+
+uint32_t SentPitch(prolink::Session& session) {
+  return Be(prolink::test::SessionStatusPacket(session), 0x8c, 4);
+}
+
+uint32_t SentBpmX100(prolink::Session& session) {
+  return Be(prolink::test::SessionStatusPacket(session), 0x92, 2);
+}
+
+// A pitch field holds -100 % (0) to +100 % (0x200000). A pitch outside wrapped: -150 % was sent as
+// +1452 %, and +1500 % as -100 % (stopped).
+TEST(PacketRangeTest, APitchOutOfRangeIsClamped) {
+  prolink::Config config;
+  prolink::Session session{config};
+  session.SetPitchPercent(-150.0);
+  EXPECT_EQ(SentPitch(session), 0u);
+  session.SetPitchPercent(1500.0);
+  EXPECT_EQ(SentPitch(session), 2 * prolink::kNeutralPitch);
+  session.SetPitchPercent(std::nan(""));
+  EXPECT_EQ(SentPitch(session), prolink::kNeutralPitch);
+}
+
+// The BPM field holds BPM x 100 in 16 bits. 700 BPM was sent as 44.64, and a negative tempo as
+// 645.36 while the beat clock used 120.
+TEST(PacketRangeTest, ATempoOutOfRangeIsClampedOrIgnored) {
+  prolink::Config config;
+  config.tempo_bpm = 128.0;
+  prolink::Session session{config};
+  session.SetTempo(700.0);
+  EXPECT_EQ(SentBpmX100(session), 65535u);
+  session.SetTempo(128.0);
+  session.SetTempo(-10.0);
+  EXPECT_EQ(SentBpmX100(session), 12800u);  // ignored
+  session.SetTempo(std::nan(""));
+  EXPECT_EQ(SentBpmX100(session), 12800u);
+}
+
+}  // namespace

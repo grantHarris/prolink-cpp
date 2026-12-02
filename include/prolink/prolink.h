@@ -206,9 +206,10 @@ struct Config {
   /// Beats per bar for local beat clock.
   int beats_per_bar = 4;
 
-  /// Base tempo for the local beat clock (BPM).
+  /// Base tempo for the local beat clock (BPM). Limited to 1-655.35 (what the packets hold); a
+  /// value that is not a positive number gives 120.
   double tempo_bpm = 120.0;
-  /// Pitch adjustment in percent (-100..+100).
+  /// Pitch adjustment in percent (-100..+100; a value outside is clamped).
   double pitch_percent = 0.0;
   /// Whether local playback is currently active.
   bool playing = false;
@@ -298,9 +299,10 @@ class Session {
   /// Set callback invoked on device lifecycle events (seen/updated/expired).
   void SetDeviceEventCallback(DeviceEventCallback cb);
 
-  /// Update local tempo (BPM) for beat/status sending.
+  /// Update local tempo (BPM) for beat/status sending. Limited to 1-655.35; a value that is not
+  /// a positive number is ignored. The beat count and phase stay.
   void SetTempo(double bpm);
-  /// Update local pitch percent for beat/status sending.
+  /// Update local pitch percent for beat/status sending (clamped to -100..+100).
   void SetPitchPercent(double percent);
   /// Toggle local playback state.
   void SetPlaying(bool playing);

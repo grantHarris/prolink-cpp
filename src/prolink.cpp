@@ -577,7 +577,13 @@ double PitchToMultiplier(uint32_t pitch) {
 }
 
 // Convert percent (-100..+100) into raw pitch value.
+// The pitch field for `percent`. A pitch field holds -100 % (0) to +100 % (0x200000): a value
+// outside is clamped, and NaN is 0 %.
 uint32_t PitchFromPercent(double percent) {
+  if (std::isnan(percent)) {
+    percent = 0.0;
+  }
+  percent = std::min(100.0, std::max(-100.0, percent));
   return static_cast<uint32_t>(
       std::lround(percent * kNeutralPitch / 100.0) + kNeutralPitch);
 }
@@ -899,7 +905,7 @@ struct Session::Impl {
   explicit Impl(Config config)
       : config_(std::move(config)),
         clock_(config_.beats_per_bar) {
-    state_.tempo_bpm = config_.tempo_bpm;
+    state_.tempo_bpm = SaneTempo(config_.tempo_bpm, 120.0);
     state_.pitch = PitchFromPercent(config_.pitch_percent);
     state_.playing = config_.playing;
     state_.master = config_.master;
@@ -1126,8 +1132,8 @@ struct Session::Impl {
 
   void SetTempo(double bpm) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    state_.tempo_bpm = bpm;
-    clock_.SetTempo(bpm);
+    state_.tempo_bpm = SaneTempo(bpm, state_.tempo_bpm);
+    clock_.SetTempo(state_.tempo_bpm);
     state_cv_.notify_all();
   }
 

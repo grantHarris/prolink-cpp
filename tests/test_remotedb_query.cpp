@@ -363,5 +363,76 @@ TEST(RemoteDbQuery, AReplyThatEchoesAnotherRequestIsRefused) {
   EXPECT_NE(log.find("does not answer"), std::string::npos) << log;
 }
 
+double SecondsSince(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+TEST(RemoteDbQuery, TheDefaultOverallLimitIs30Seconds) {
+  EXPECT_EQ(RemoteDbOptions{}.total_timeout_ms, 30000);
+}
+
+// A player that sends one byte before each read limit ends would hold the query for one limit per
+// byte; the overall limit stops it.
+TEST(RemoteDbQuery, OneDeadlineBoundsATrickledReply) {
+  PlayerConfig config;
+  config.respond = Player();
+  config.trickle_ms = 100;
+  FakePlayer player(std::move(config));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  auto o = Options(&log);
+  o.timeout_ms = 400;
+  o.total_timeout_ms = 1000;
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, o));
+  const double s = SecondsSince(t0);
+  EXPECT_GE(s, 0.9);
+  EXPECT_LT(s, 1.6);
+  EXPECT_NE(log.find("timed out"), std::string::npos) << log;
+}
+
+TEST(RemoteDbQuery, OneDeadlineCoversPortDiscovery) {
+  PlayerConfig config;
+  config.respond = Player();
+  config.stall_discovery = true;
+  FakePlayer player(std::move(config));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  auto o = Options(&log);
+  o.timeout_ms = 5000;
+  o.total_timeout_ms = 300;
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, o));
+  EXPECT_LT(SecondsSince(t0), 1.5);
+  EXPECT_NE(log.find("port discovery: timed out"), std::string::npos) << log;
+}
+
+// 0 or less: no overall limit. Each wait still has timeout_ms.
+TEST(RemoteDbQuery, NoOverallLimitWhenTheTotalIsZero) {
+  PlayerConfig config;
+  config.respond = [](const ParsedMessage& m) -> std::vector<uint8_t> {
+    if (m.type == 0x0000) return BuildMessage(m.txid, 0x4000, {MakeUInt32(0), MakeUInt32(0)});
+    return BuildMessage(m.txid, 0x4000, {MakeUInt32(0x2002), MakeUInt32(0xffffffff)});  // none
+  };
+  config.trickle_ms = 15;  // 89 bytes in all: about 1.3 s
+  FakePlayer player(std::move(config));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  auto o = Options(&log);
+  o.timeout_ms = 400;
+  o.total_timeout_ms = 0;
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, o));
+  EXPECT_NE(log.find("has no metadata"), std::string::npos) << log;
+}
+
+TEST(RemoteDbQuery, ANegativeTotalIsNoOverallLimit) {
+  FakePlayer player(Player());
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  auto o = Options(&log);
+  o.total_timeout_ms = -1;
+  EXPECT_TRUE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, o)) << log;
+}
+
 }  // namespace
 }  // namespace prolink

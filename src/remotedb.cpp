@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -460,9 +462,27 @@ int OpenTcpSocket() {
 #endif
 }
 
+using Clock = std::chrono::steady_clock;
+
+// One query's limits: a deadline for the whole query and a limit for each wait.
+struct Limits {
+  Clock::time_point deadline = Clock::time_point::max();
+  int step_ms = 10000;
+
+  static Limits From(const RemoteDbOptions& o) {
+    Limits l;
+    if (o.total_timeout_ms > 0) {
+      l.deadline = Clock::now() + std::chrono::milliseconds(o.total_timeout_ms);
+    }
+    l.step_ms = o.timeout_ms;
+    return l;
+  }
+};
+
+// A non-blocking TCP socket whose every wait obeys the Limits.
 class TcpSocket : public detail::ByteSource {
  public:
-  explicit TcpSocket(int timeout_ms) : timeout_ms_(timeout_ms) {}
+  explicit TcpSocket(const Limits& limits) : limits_(limits) {}
   ~TcpSocket() override { Close(); }
   TcpSocket(const TcpSocket&) = delete;
   TcpSocket& operator=(const TcpSocket&) = delete;
@@ -470,6 +490,11 @@ class TcpSocket : public detail::ByteSource {
   // On failure returns false and says why in `error`.
   bool Connect(const std::string& ip, uint16_t port, std::string* error) {
     Close();
+    wait_error_.clear();
+    if (!WithinDeadline()) {
+      *error = "connect: " + wait_error_;
+      return false;
+    }
     fd_ = OpenTcpSocket();
     if (fd_ < 0) return Fail("socket", error);
     detail::ConfigureNoSigPipe(fd_);
@@ -484,56 +509,102 @@ class TcpSocket : public detail::ByteSource {
     }
 
     const int flags = fcntl(fd_, F_GETFL, 0);
-    fcntl(fd_, F_SETFL, flags | O_NONBLOCK);
-    int rc = ::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (flags < 0 || fcntl(fd_, F_SETFL, flags | O_NONBLOCK) != 0) return Fail("fcntl", error);
+    const int rc = ::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     if (rc < 0 && errno != EINPROGRESS) return Fail("connect", error);
     if (rc < 0) {
-      pollfd pfd{};
-      pfd.fd = fd_;
-      pfd.events = POLLOUT;
-      do {
-        rc = ::poll(&pfd, 1, timeout_ms_);
-      } while (rc < 0 && errno == EINTR);
-      if (rc == 0) {
+      if (!Wait(POLLOUT)) {
         Close();
-        *error = "connect timed out";
+        *error = "connect: " + wait_error_;
         return false;
       }
-      if (rc < 0) return Fail("poll", error);
       int err = 0;
       socklen_t errlen = sizeof(err);
-      getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &errlen);
+      if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &errlen) != 0) return Fail("getsockopt", error);
       if (err != 0) {
         errno = err;
         return Fail("connect", error);
       }
     }
-    fcntl(fd_, F_SETFL, flags);
-
-    timeval tv{};
-    tv.tv_sec = timeout_ms_ / 1000;
-    tv.tv_usec = (timeout_ms_ % 1000) * 1000;
-    setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     return true;
   }
 
   bool Send(const std::vector<uint8_t>& data) {
-    return detail::SendAll(fd_, data.data(), data.size());
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kFlags = 0;  // macOS: ConfigureNoSigPipe set SO_NOSIGPIPE
+#endif
+    size_t sent = 0;
+    while (sent < data.size()) {
+      if (!WithinDeadline()) return false;
+      const ssize_t n = ::send(fd_, data.data() + sent, data.size() - sent, kFlags);
+      if (n > 0) {
+        sent += static_cast<size_t>(n);
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (!Wait(POLLOUT)) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
   }
 
   bool ReadExact(uint8_t* out, size_t len) override {
     size_t got = 0;
     while (got < len) {
+      if (!WithinDeadline()) return false;
       const ssize_t n = ::recv(fd_, out + got, len - got, 0);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) return false;
-      got += static_cast<size_t>(n);
+      if (n > 0) {
+        got += static_cast<size_t>(n);
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (!Wait(POLLIN)) return false;
+      } else {
+        return false;  // closed, or an error
+      }
     }
     return true;
   }
 
+  // Why the last send or read stopped on a limit ("timed out", "poll: ..."), or "".
+  const std::string& wait_error() const { return wait_error_; }
+
  private:
+  // False, with the reason in wait_error_, when the query's deadline has passed.
+  bool WithinDeadline() {
+    if (Clock::now() >= limits_.deadline) {
+      wait_error_ = "timed out";
+      return false;
+    }
+    return true;
+  }
+
+  // Waits until the socket is ready, at most the limit for each wait and the query's deadline.
+  bool Wait(short events) {
+    const auto end =
+        std::min(Clock::now() + std::chrono::milliseconds(limits_.step_ms), limits_.deadline);
+    for (;;) {
+      const auto now = Clock::now();
+      if (now >= end) {
+        wait_error_ = "timed out";
+        return false;
+      }
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+      pollfd pfd{fd_, events, 0};
+      const int rc = ::poll(&pfd, 1,
+                            static_cast<int>(std::min<long long>(left + 1, std::numeric_limits<int>::max())));
+      if (rc > 0) return true;
+      if (rc < 0 && errno != EINTR) {
+        wait_error_ = std::string("poll: ") + std::strerror(errno);
+        return false;
+      }
+    }
+  }
+
   bool Fail(const char* what, std::string* error) {
     *error = std::string(what) + ": " + std::strerror(errno);
     Close();
@@ -547,18 +618,24 @@ class TcpSocket : public detail::ByteSource {
     }
   }
 
-  int timeout_ms_;
+  Limits limits_;
   int fd_ = -1;
+  std::string wait_error_;
 };
+
+// What a failed send or read gives as the reason: the limit that stopped it, else `fallback`.
+std::string WhyStopped(const TcpSocket& sock, const std::string& fallback) {
+  return sock.wait_error().empty() ? fallback : sock.wait_error();
+}
 
 void Log(const RemoteDbOptions& options, const std::string& message) {
   if (options.log) options.log("[remotedb] " + message);
 }
 
 // Asks the player which port its dbserver listens on.
-bool DiscoverPort(const std::string& ip, const RemoteDbOptions& options, uint16_t* out_port,
+bool DiscoverPort(const std::string& ip, const Limits& limits, uint16_t* out_port,
                   std::string* error) {
-  TcpSocket sock(options.timeout_ms);
+  TcpSocket sock(limits);
   if (!sock.Connect(ip, kPortDiscoveryPort, error)) {
     *error = "port discovery: " + *error;
     return false;
@@ -569,7 +646,7 @@ bool DiscoverPort(const std::string& ip, const RemoteDbOptions& options, uint16_
   req.insert(req.end(), kName, kName + sizeof(kName));
   uint8_t resp[2];
   if (!sock.Send(req) || !sock.ReadExact(resp, 2)) {
-    *error = "port discovery: no reply";
+    *error = "port discovery: " + WhyStopped(sock, "no reply");
     return false;
   }
   *out_port = static_cast<uint16_t>((resp[0] << 8) | resp[1]);
@@ -590,10 +667,13 @@ bool DiscoverPort(const std::string& ip, const RemoteDbOptions& options, uint16_
 bool Exchange(TcpSocket& sock, uint32_t txid, uint16_t type, const std::vector<FieldValue>& args,
               ParsedMessage* reply, std::string* error) {
   if (!sock.Send(detail::BuildMessage(txid, type, args))) {
-    *error = "send failed";
+    *error = "send: " + WhyStopped(sock, "failed");
     return false;
   }
-  if (!detail::ReadMessage(sock, reply, error)) return false;
+  if (!detail::ReadMessage(sock, reply, error)) {
+    *error = WhyStopped(sock, *error);
+    return false;
+  }
   if (reply->txid != txid) {
     *error = "a reply of another transaction (" + std::to_string(reply->txid) + ")";
     return false;
@@ -601,17 +681,20 @@ bool Exchange(TcpSocket& sock, uint32_t txid, uint16_t type, const std::vector<F
   return true;
 }
 
-bool ConnectAndSetup(const std::string& device_ip, uint8_t device_number,
-                     const RemoteDbOptions& options, TcpSocket& sock, std::string* error) {
+bool ConnectAndSetup(const std::string& device_ip, uint8_t device_number, const Limits& limits,
+                     TcpSocket& sock, std::string* error) {
   uint16_t port = 0;
-  if (!DiscoverPort(device_ip, options, &port, error)) return false;
+  if (!DiscoverPort(device_ip, limits, &port, error)) return false;
   if (!sock.Connect(device_ip, port, error)) return false;
 
   // The greeting: a UInt32 field of 1, answered with the same.
   const std::vector<uint8_t> greeting = {0x11, 0, 0, 0, 1};
   uint8_t reply[5];
-  if (!sock.Send(greeting) || !sock.ReadExact(reply, 5) ||
-      !std::equal(greeting.begin(), greeting.end(), reply)) {
+  if (!sock.Send(greeting) || !sock.ReadExact(reply, 5)) {
+    *error = "greeting: " + WhyStopped(sock, "no reply");
+    return false;
+  }
+  if (!std::equal(greeting.begin(), greeting.end(), reply)) {
     *error = "greeting refused";
     return false;
   }
@@ -646,8 +729,9 @@ std::optional<TrackMetadata> QueryMetadata(const std::string& device_ip, uint8_t
              ", type " + std::to_string(track_type) + ")";
     return std::nullopt;
   }
-  TcpSocket sock(options.timeout_ms);
-  if (!ConnectAndSetup(device_ip, device_number, options, sock, error)) return std::nullopt;
+  const Limits limits = Limits::From(options);
+  TcpSocket sock(limits);
+  if (!ConnectAndSetup(device_ip, device_number, limits, sock, error)) return std::nullopt;
 
   const uint32_t lookup = MakeLookupDescriptor(device_number, track_slot, track_type);
   ParsedMessage resp;
@@ -687,7 +771,10 @@ std::optional<TrackMetadata> QueryMetadata(const std::string& device_ip, uint8_t
   }
 
   TrackMetadata metadata;
-  if (!detail::ReadMetadataMenu(sock, available, kMenuTxid, &metadata, error)) return std::nullopt;
+  if (!detail::ReadMetadataMenu(sock, available, kMenuTxid, &metadata, error)) {
+    *error = "menu: " + WhyStopped(sock, *error);
+    return std::nullopt;
+  }
   return metadata;
 }
 
@@ -698,8 +785,9 @@ std::vector<uint8_t> QueryArt(const std::string& device_ip, uint8_t device_numbe
     *error = "no artwork id";
     return {};
   }
-  TcpSocket sock(options.timeout_ms);
-  if (!ConnectAndSetup(device_ip, device_number, options, sock, error)) return {};
+  const Limits limits = Limits::From(options);
+  TcpSocket sock(limits);
+  if (!ConnectAndSetup(device_ip, device_number, limits, sock, error)) return {};
 
   const uint32_t lookup = MakeLookupDescriptor(device_number, track_slot, track_type);
   ParsedMessage resp;

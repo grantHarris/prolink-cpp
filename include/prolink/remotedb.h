@@ -22,12 +22,20 @@ struct TrackMetadata {
 struct RemoteDbOptions {
   /// Gets one line for each failed query, with the reason. Never called on success.
   std::function<void(const std::string&)> log;
-  /// Limit for each connect and each read, in milliseconds. CDJs can be slow to render menus.
+  /// Limit for each connect and each wait for data, in milliseconds. CDJs can be slow to render
+  /// menus. A player that sends a little data before each limit ends is not stopped by it; use
+  /// total_timeout_ms for that.
   int timeout_ms = 10000;
+  /// One limit for the whole query, from port discovery to the last byte, in milliseconds.
+  /// 0 or less: no overall limit, so a player that keeps sending a little data can hold the query
+  /// for as long as it does.
+  int total_timeout_ms = 30000;
 };
 
-/// Queries track metadata from a player's dbserver. Blocks for up to a few timeouts: call it from a
-/// worker thread, never from a render or audio thread.
+/// Queries track metadata from a player's dbserver. Blocks until the reply is read or a limit
+/// stops the query: at most options.total_timeout_ms (30 s by default) for the whole query, and
+/// at most options.timeout_ms for each connect and each wait for data. Call it from a worker
+/// thread, never from a render or audio thread.
 ///
 /// device_ip: the IP of the player that holds the media, which is `StatusInfo::track_device_id`,
 ///   not the player that plays the track (a linked track plays from another player's USB).

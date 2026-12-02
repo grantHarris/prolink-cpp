@@ -116,6 +116,9 @@ std::vector<uint8_t> SessionStatusPacket(Session& session);
 // The keep-alive packet the session would send now (it sends nothing).
 std::vector<uint8_t> SessionKeepAlivePacket(Session& session);
 
+// The session's local beat clock: the beat number now.
+uint32_t LocalBeatNumber(Session& session);
+
 }  // namespace test
 #endif
 

@@ -34,6 +34,7 @@ void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
 bool IsLocalMaster(Session& session);
 std::vector<uint8_t> SessionStatusPacket(Session& session);
 std::vector<uint8_t> SessionKeepAlivePacket(Session& session);
+uint32_t LocalBeatNumber(Session& session);
 }  // namespace test
 #endif
 
@@ -354,6 +355,7 @@ class Session {
   friend bool test::IsLocalMaster(Session& session);
   friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
   friend std::vector<uint8_t> test::SessionKeepAlivePacket(Session& session);
+  friend uint32_t test::LocalBeatNumber(Session& session);
 #endif
 };
 

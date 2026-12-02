@@ -582,6 +582,18 @@ uint32_t PitchFromPercent(double percent) {
       std::lround(percent * kNeutralPitch / 100.0) + kNeutralPitch);
 }
 
+// The highest tempo a BPM field (BPM x 100 in 16 bits) holds, and the lowest we clock.
+constexpr double kMaxTempoBpm = 655.35;
+constexpr double kMinTempoBpm = 1.0;
+
+// `bpm` limited to what the packets hold; `fallback` when it is not a positive number.
+double SaneTempo(double bpm, double fallback) {
+  if (!(bpm > 0.0) || !std::isfinite(bpm)) {
+    return fallback;
+  }
+  return std::min(kMaxTempoBpm, std::max(kMinTempoBpm, bpm));
+}
+
 // Beat payload template based on observed packets (see Analysis.tex beat packet layout).
 // Fields at offsets documented above are overwritten before sending.
 const std::vector<uint8_t>& BeatPayloadTemplate() {
@@ -881,6 +893,7 @@ struct Session::Impl {
   friend bool test::IsLocalMaster(Session& session);
   friend std::vector<uint8_t> test::SessionStatusPacket(Session& session);
   friend std::vector<uint8_t> test::SessionKeepAlivePacket(Session& session);
+  friend uint32_t test::LocalBeatNumber(Session& session);
 #endif
 
   explicit Impl(Config config)
@@ -1575,18 +1588,27 @@ struct Session::Impl {
           should_request_new_master = true;
         }
       }
+      const bool new_master = master_device_number_ != info.device_number;
       master_status_ = info;
       master_device_number_ = info.device_number;
       if (info.beat.has_value()) {
         master_beat_number_ = info.beat.value();
       }
-      if (config_.follow_master && info.bpm.has_value() && info.beat.has_value()) {
-        const double bpm = info.bpm.value() / 100.0;
+      if (config_.follow_master && info.bpm.has_value()) {
+        // Follow the master's effective tempo (track tempo x pitch), with a neutral pitch of our
+        // own, so the tempo we clock and report is the one the master plays.
+        const double bpm = SaneTempo(info.bpm.value() / 100.0 * info.pitch / kNeutralPitch,
+                                     state_.tempo_bpm);
         state_.tempo_bpm = bpm;
-        clock_.SetTempo(bpm);
-        clock_.AlignToBeatNumber(info.beat.value(), info.beat_within_bar, now);
+        state_.pitch = kNeutralPitch;
+        clock_.SetTempo(bpm, now);
         state_.synced = true;
-        last_sent_beat_ = 0;
+        // A status says which beat is playing, not when it started: the master's beat packets set
+        // the phase. Only a new master's first status sets the beat, as a first guess.
+        if (new_master && info.beat.has_value()) {
+          clock_.AlignToBeatNumber(info.beat.value(), info.beat_within_bar, now);
+          last_sent_beat_ = 0;
+        }
       }
     }
     // Log and send after the lock is released: a log callback may call Stop().
@@ -2525,6 +2547,11 @@ std::vector<uint8_t> SessionStatusPacket(Session& session) {
 
 std::vector<uint8_t> SessionKeepAlivePacket(Session& session) {
   return session.impl_->BuildKeepAliveInternal();
+}
+
+uint32_t LocalBeatNumber(Session& session) {
+  std::lock_guard<std::mutex> lock(session.impl_->state_mutex_);
+  return session.impl_->clock_.Snapshot(std::chrono::steady_clock::now()).beat;
 }
 
 }  // namespace test

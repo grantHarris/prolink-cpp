@@ -1546,6 +1546,11 @@ struct Session::Impl {
 
   // Update or create a device record from keep-alive packets.
   void UpdateDeviceFromKeepAlive(const KeepAliveInfo& info) {
+    // A CDJ-3000 can also announce itself as an NXS-GW gateway (device 25, name "NXS-GW"). That
+    // keep-alive is a presence signal, not a device.
+    if (info.device_number == 0x19 && info.device_name == "NXS-GW") {
+      return;
+    }
     const auto now = std::chrono::steady_clock::now();
     DeviceInfo snapshot;
     DeviceEventType event_type = DeviceEventType::kSeen;

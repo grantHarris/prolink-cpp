@@ -7,7 +7,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace prolink::detail {
 namespace {
@@ -101,6 +103,104 @@ TEST(RemoteDbWire, RefusesMoreArgsThanTheTypeListHolds) {
   EXPECT_FALSE(ReadMessage(src, &msg, &error));
 }
 
+TEST(RemoteDbWire, TheArgumentTypeListIsTwelveBytes) {
+  for (uint8_t len : {11, 13}) {
+    std::vector<uint8_t> m = {0x11, 0x87, 0x23, 0x49, 0xae, 0x11, 0, 0, 0, 1,
+                              0x10, 0x40, 0x00, 0x0f, 0, 0x14, 0, 0, 0, len};
+    m.resize(m.size() + len, kArgTypeUInt32);
+    BufferSource src(m);
+    ParsedMessage msg;
+    std::string error;
+    EXPECT_FALSE(ReadMessage(src, &msg, &error)) << "a type list of " << int(len) << " bytes";
+  }
+}
+
+// Serves a message header and then `count` binary fields of `len` bytes each, made as they are
+// read, so a test can offer hundreds of megabytes without holding them.
+class BinaryFieldsSource : public ByteSource {
+ public:
+  BinaryFieldsSource(std::vector<uint8_t> header, int count, uint32_t len)
+      : header_(std::move(header)), count_(count), len_(len) {}
+  bool ReadExact(uint8_t* out, size_t len) override {
+    size_t done = 0;
+    while (done < len) {
+      const size_t n = Next(out + done, len - done);
+      if (n == 0) return false;
+      done += n;
+    }
+    served_ += len;
+    return true;
+  }
+  size_t served() const { return served_; }
+
+ private:
+  // Writes up to `len` next bytes to `out`; 0 at the end.
+  size_t Next(uint8_t* out, size_t len) {
+    if (pos_ < header_.size()) {
+      *out = header_[pos_++];
+      return 1;
+    }
+    const uint64_t field = 5 + uint64_t{len_};
+    const uint64_t at = pos_ - header_.size();
+    if (at >= field * static_cast<uint64_t>(count_)) return 0;
+    const uint64_t in_field = at % field;
+    if (in_field == 0) {
+      *out = 0x14;
+    } else if (in_field < 5) {
+      *out = static_cast<uint8_t>(len_ >> (8 * (4 - in_field)));
+    } else {
+      const size_t n = static_cast<size_t>(std::min<uint64_t>(len, field - in_field));
+      std::memset(out, 0xab, n);
+      pos_ += n;
+      return n;
+    }
+    ++pos_;
+    return 1;
+  }
+
+  std::vector<uint8_t> header_;
+  int count_;
+  uint32_t len_;
+  uint64_t pos_ = 0;
+  size_t served_ = 0;
+};
+
+// Each field may hold 16 MiB, but one message may not hold 12 of them (192 MiB).
+TEST(RemoteDbWire, OneMessageHoldsAtMost16MiBOfFields) {
+  BinaryFieldsSource src(Header(12, kArgTypeBinary), 12, kMaxBinaryBytes);
+  ParsedMessage msg;
+  std::string error;
+  EXPECT_FALSE(ReadMessage(src, &msg, &error));
+  EXPECT_NE(error.find("too large"), std::string::npos) << error;
+  size_t held = 0;
+  for (const auto& a : msg.args) held += a.bin_val.size();
+  EXPECT_LE(held, size_t{kMaxBinaryBytes});
+  EXPECT_LE(src.served(), size_t{kMaxBinaryBytes} + 1024);
+}
+
+TEST(RemoteDbWire, FieldsWithinTheMessageLimitAreRead) {
+  BinaryFieldsSource src(Header(4, kArgTypeBinary), 4, kMaxBinaryBytes / 4 - 16);
+  ParsedMessage msg;
+  std::string error;
+  ASSERT_TRUE(ReadMessage(src, &msg, &error)) << error;
+  ASSERT_EQ(msg.args.size(), 4u);
+  EXPECT_EQ(msg.args[3].bin_val.size(), kMaxBinaryBytes / 4 - 16);
+  EXPECT_EQ(msg.args[3].bin_val.back(), 0xab);
+}
+
+// A binary that announces 16 MiB and sends 10 bytes must not cost 16 MiB of memory.
+TEST(RemoteDbWire, ABinaryGrowsAsItsBytesArrive) {
+  auto m = Header(1, kArgTypeBinary);
+  m.insert(m.end(), {0x14, 0x01, 0x00, 0x00, 0x00});  // 16 MiB announced
+  m.resize(m.size() + 10, 0xab);
+  BufferSource src(m);
+  ParsedMessage msg;
+  std::string error;
+  EXPECT_FALSE(ReadMessage(src, &msg, &error));
+  ASSERT_EQ(msg.args.size(), 1u);
+  EXPECT_LE(msg.args[0].bin_val.capacity(), size_t{1024 * 1024});
+}
+
 TEST(RemoteDbWire, ChoosesTheMetadataRequestByTrackType) {
   EXPECT_EQ(MetadataRequestFor(3, 1), 0x2002);  // rekordbox track on USB
   EXPECT_EQ(MetadataRequestFor(3, 2), 0x2202);  // unanalyzed file
@@ -108,6 +208,22 @@ TEST(RemoteDbWire, ChoosesTheMetadataRequestByTrackType) {
   EXPECT_FALSE(MetadataRequestFor(0, 0));       // no track
   EXPECT_FALSE(MetadataRequestFor(9, 1));       // Beatport LINK stream: no dbserver data
   EXPECT_FALSE(MetadataRequestFor(14, 1));
+}
+
+TEST(RemoteDbWire, ATimeoutOfZeroOrLessMeansTheDefault) {
+  EXPECT_EQ(WaitLimitMs(0), 10000);
+  EXPECT_EQ(WaitLimitMs(-1), 10000);
+  EXPECT_EQ(WaitLimitMs(std::numeric_limits<int>::min()), 10000);
+  EXPECT_EQ(WaitLimitMs(1), 1);
+  EXPECT_EQ(WaitLimitMs(400), 400);
+}
+
+TEST(RemoteDbWire, AFailedNoSigPipeOptionIsReported) {
+#ifdef SO_NOSIGPIPE
+  EXPECT_FALSE(ConfigureNoSigPipe(-1));
+#else
+  GTEST_SKIP() << "no SO_NOSIGPIPE here: sends use MSG_NOSIGNAL";
+#endif
 }
 
 TEST(RemoteDbWire, ASendToAClosedPeerFailsWithoutSigpipe) {
@@ -167,7 +283,7 @@ TEST(RemoteDbWire, KeepsTheItemsReadBeforeTheConnectionEnds) {
   BufferSource src(bytes);  // two of three items, then the end
   TrackMetadata metadata;
   std::string error;
-  EXPECT_TRUE(ReadMetadataMenu(src, 3, &metadata, &error)) << error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 3, 2, &metadata, &error)) << error;
   EXPECT_EQ(metadata.title, "Windowlicker");
   EXPECT_EQ(metadata.artist, "Aphex Twin");
 }
@@ -176,7 +292,51 @@ TEST(RemoteDbWire, AMenuWithNoItemsBeforeTheEndFails) {
   BufferSource src({});
   TrackMetadata metadata;
   std::string error;
-  EXPECT_FALSE(ReadMetadataMenu(src, 3, &metadata, &error));
+  EXPECT_FALSE(ReadMetadataMenu(src, 3, 2, &metadata, &error));
+}
+
+std::vector<uint8_t> Cat(std::initializer_list<std::vector<uint8_t>> parts) {
+  std::vector<uint8_t> out;
+  for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
+  return out;
+}
+
+TEST(RemoteDbWire, AMenuEndsWithItsFooter) {
+  BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), MenuItem(0x07, "Aphex Twin"),
+                        BuildMessage(2, 0x4201, {})}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 2, 2, &metadata, &error)) << error;
+  EXPECT_EQ(metadata.title, "Windowlicker");
+  EXPECT_EQ(metadata.artist, "Aphex Twin");
+}
+
+// The reply announced one item: a second one is not read as an item (it would replace the title).
+TEST(RemoteDbWire, AMenuItemBeyondTheAnnouncedCountIsRefused) {
+  BufferSource src(Cat({MenuItem(0x04, "Real title"), MenuItem(0x04, "Injected title"),
+                        BuildMessage(2, 0x4201, {})}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_FALSE(ReadMetadataMenu(src, 1, 2, &metadata, &error));
+  EXPECT_NE(metadata.title, "Injected title");
+  EXPECT_NE(error.find("more items than the 1 announced"), std::string::npos) << error;
+}
+
+TEST(RemoteDbWire, AMessageOtherThanTheFooterAfterTheItemsIsRefused) {
+  BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), BuildMessage(2, 0x4000, {})}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_FALSE(ReadMetadataMenu(src, 1, 2, &metadata, &error));
+  EXPECT_NE(error.find("footer"), std::string::npos) << error;
+}
+
+// Every announced item arrived, then the connection ended before the footer: keep the items.
+TEST(RemoteDbWire, KeepsAllTheItemsWhenTheFooterDoesNotArrive) {
+  BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), MenuItem(0x07, "Aphex Twin")}));
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 2, 2, &metadata, &error)) << error;
+  EXPECT_EQ(metadata.title, "Windowlicker");
 }
 
 }  // namespace

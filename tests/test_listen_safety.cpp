@@ -5,7 +5,17 @@
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -106,6 +116,91 @@ TEST(PortDispatch, AStatusOnTheStatusPortIsParsed) {
                                        false, true, 0xff),
       "169.254.20.2", 50002);
   EXPECT_EQ(statuses, 1);
+}
+
+}  // namespace
+
+namespace {
+
+// Without device_ip, the session still knows its own packets: they come from one of this host's
+// addresses with its device number. Our broadcasts loop back to our own sockets.
+TEST(ListenSafetyTest, OurOwnPacketsAreNotADeviceWithoutDeviceIp) {
+  prolink::Config config;
+  config.device_number = 7;
+  config.master = true;
+  prolink::Session session{config};
+  prolink::test::InjectPacket(
+      session,
+      prolink::test::BuildStatusPacket(7, "prolink-cpp", 12000, prolink::kNeutralPitch, 1, 1,
+                                       /*is_master=*/true, false, true, 0xff),
+      "127.0.0.1");
+  EXPECT_EQ(prolink::test::GetDeviceRecordCount(session), 0u);
+  EXPECT_FALSE(session.GetTempoMaster().has_value()) << "the session is its own tempo master";
+}
+
+std::string WriteCapture(const std::string& name, const std::vector<uint8_t>& packet) {
+  const std::string path = testing::TempDir() + name;
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  const uint64_t timestamp = 1;
+  const uint32_t length = static_cast<uint32_t>(packet.size());
+  out.write(reinterpret_cast<const char*>(&timestamp), sizeof(timestamp));
+  out.write(reinterpret_cast<const char*>(&length), sizeof(length));
+  out.write(reinterpret_cast<const char*>(packet.data()), packet.size());
+  return path;
+}
+
+// A replay never transmits: a keep-alive in the capture gives a device an address, but a command
+// to that device must not be sent. The address is 127.0.0.1, so nothing leaves this host.
+TEST(ListenSafetyTest, AReplaySendsNoCommands) {
+  const auto path = WriteCapture(
+      "prolink_replay_command.bin",
+      prolink::test::BuildKeepAlivePacket(2, 1, "CDJ-3000", {1, 2, 3, 4, 5, 6}, "127.0.0.1"));
+  std::vector<std::string> log;
+  prolink::Config config;
+  config.replay_file = path;
+  config.log_callback = [&](const std::string& line) { log.push_back(line); };
+  prolink::Session session{config};
+  ASSERT_TRUE(session.Start());
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  ASSERT_EQ(session.GetDevices().size(), 1u);
+  session.SendSyncControl(2, static_cast<prolink::SyncCommand>(0x00));  // not a real command
+  session.RequestMasterRole();
+  session.Stop();
+  const auto metrics = session.GetMetrics();
+  EXPECT_EQ(metrics.packets_sent, 0u);
+  EXPECT_EQ(metrics.send_errors, 0u);
+  bool said_why = false;
+  for (const auto& line : log) said_why |= line.find("replay") != std::string::npos &&
+                                           line.find("not sent") != std::string::npos;
+  EXPECT_TRUE(said_why);
+}
+
+// Keep-alives go by unicast only to active devices, and each send is counted. All addresses are
+// 127.0.0.1: the session hears its own keep-alives, which it counts as received.
+TEST(ListenSafetyTest, KeepAlivesAreNotUnicastToExpiredDevices) {
+  prolink::Config config;
+  config.send_beats = config.send_status = false;
+  config.send_announces = true;
+  config.announce_interval_ms = 100;
+  config.bind_address = "127.0.0.1";
+  config.device_ip = "127.0.0.1";
+  config.announce_address = "127.0.0.1";
+  config.broadcast_address = "127.0.0.1";
+  config.log_callback = [](const std::string&) {};
+  prolink::Session session{config};
+  if (!session.Start()) GTEST_SKIP() << session.GetLastError();
+  prolink::test::InjectKeepAlive(session, 2, 1, "CDJ-3000", "127.0.0.1", {1, 2, 3, 4, 5, 6});
+  // Device 2 goes away: it expires, but its record stays for 10 x device_timeout.
+  prolink::test::PruneDevices(session, std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  ASSERT_TRUE(session.GetDevices().empty());
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  const auto before = session.GetMetrics();
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  const auto after = session.GetMetrics();
+  session.Stop();
+  const auto sent = after.packets_sent - before.packets_sent;
+  const auto heard = after.packets_received - before.packets_received;
+  EXPECT_LE(heard, sent + 1) << "sent " << sent << ", heard " << heard;
 }
 
 }  // namespace

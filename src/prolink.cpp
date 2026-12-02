@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -249,6 +250,25 @@ std::vector<uint8_t> BuildKeepAlive(uint8_t device_number, uint8_t device_type,
   packet.push_back(device_type);
   packet.push_back(0x64);
   return packet;
+}
+
+// The IPv4 addresses of this host's interfaces (loopback included).
+std::vector<std::string> LocalIpv4Addresses() {
+  std::vector<std::string> addresses;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0) {
+    return addresses;
+  }
+  for (const ifaddrs* entry = list; entry != nullptr; entry = entry->ifa_next) {
+    if (entry->ifa_addr == nullptr || entry->ifa_addr->sa_family != AF_INET) continue;
+    char buffer[INET_ADDRSTRLEN] = {0};
+    const auto* addr = reinterpret_cast<const sockaddr_in*>(entry->ifa_addr);
+    if (inet_ntop(AF_INET, &addr->sin_addr, buffer, sizeof(buffer)) != nullptr) {
+      addresses.emplace_back(buffer);
+    }
+  }
+  freeifaddrs(list);
+  return addresses;
 }
 
 // Convert a string address and port into a sockaddr_in.
@@ -841,6 +861,11 @@ struct Session::Impl {
     state_.synced = config_.synced;
     clock_.SetTempo(state_.tempo_bpm);
     clock_.SetPlaying(state_.playing);
+    replay_mode_ = !config_.replay_file.empty();
+    if (replay_mode_) {  // a replay reads a capture: it must never transmit
+      config_.send_beats = config_.send_status = config_.send_announces = false;
+    }
+    local_addresses_ = LocalIpv4Addresses();
   }
 
   bool Start() {
@@ -883,11 +908,8 @@ struct Session::Impl {
       running_ = false;
       return false;
     }
-    replay_mode_ = !config_.replay_file.empty();
-    if (replay_mode_) {  // a replay reads a capture: it must never transmit
-      config_.send_beats = config_.send_status = config_.send_announces = false;
-    }
-    if (!config_.replay_file.empty()) {
+    local_addresses_ = LocalIpv4Addresses();  // no worker runs now
+    if (replay_mode_) {
       replay_stream_.open(config_.replay_file, std::ios::binary | std::ios::in);
       if (!replay_stream_) {
         SetStartError("failed to open replay file: " + config_.replay_file);
@@ -1246,15 +1268,21 @@ struct Session::Impl {
 
   // A packet we sent ourselves: our device number from our own address. The same number from
   // another host is a real device (rekordbox, another tool) and is kept.
+  // Our own broadcasts loop back to our sockets. A packet is ours when it has our device number
+  // and comes from device_ip or, without device_ip, from one of this host's addresses.
   bool IsOwnPacket(const uint8_t* data, size_t length, uint8_t type,
                    const std::string& from) const {
-    if (config_.device_ip.empty() || from != config_.device_ip) {
-      return false;
-    }
     const size_t offset = type == static_cast<uint8_t>(PacketType::kDeviceKeepAlive)
                               ? kOffsetKeepAliveDeviceNumber
                               : kOffsetDeviceNumber;
-    return length > offset && data[offset] == config_.device_number;
+    if (from.empty() || length <= offset || data[offset] != config_.device_number) {
+      return false;
+    }
+    if (!config_.device_ip.empty()) {
+      return from == config_.device_ip;
+    }
+    return std::find(local_addresses_.begin(), local_addresses_.end(), from) !=
+           local_addresses_.end();
   }
 
   void ProcessPacket(const uint8_t* data, size_t length,
@@ -1616,19 +1644,25 @@ struct Session::Impl {
     const auto broadcast_addr = MakeSockaddr(config_.announce_address, kAnnouncePort);
     while (running_) {
       const auto packet = BuildKeepAliveInternal();
-      // Try broadcast first
       const ssize_t result = announce_socket_.SendTo(packet, broadcast_addr);
       RecordSendResult("announce", result, packet.size());
 
-      // Also send unicast to each known device (workaround for iOS
-      // broadcast restrictions)
+      // Also unicast to each active device (some hosts, such as iOS, block broadcast sends).
+      // Copy the addresses under the lock and send after it: a send can block.
+      std::vector<std::string> targets;
       {
         std::lock_guard<std::mutex> lock(devices_mutex_);
         for (const auto& [num, record] : devices_) {
-          if (record.info.ip_address.empty()) continue;
-          const auto unicast_addr = MakeSockaddr(record.info.ip_address, kAnnouncePort);
-          announce_socket_.SendTo(packet, unicast_addr);
+          if (!record.active || num == config_.device_number ||
+              record.info.ip_address.empty()) {
+            continue;
+          }
+          targets.push_back(record.info.ip_address);
         }
+      }
+      for (const auto& ip : targets) {
+        const ssize_t sent = announce_socket_.SendTo(packet, MakeSockaddr(ip, kAnnouncePort));
+        RecordSendResult("announce", sent, packet.size());
       }
 
       if (!SleepFor(std::chrono::milliseconds(config_.announce_interval_ms))) {
@@ -1929,6 +1963,10 @@ struct Session::Impl {
   // The address of a device we know. A command is never broadcast to every player: with no known
   // address it is not sent at all.
   std::optional<sockaddr_in> CommandAddress(uint8_t device, const char* what) {
+    if (replay_mode_) {
+      Log(std::string(what) + " not sent: a replay never transmits");
+      return std::nullopt;
+    }
     const auto ip = LookupDeviceIp(device);
     if (!ip) {
       Log(std::string(what) + " not sent: device " + std::to_string(device) +
@@ -2164,7 +2202,8 @@ struct Session::Impl {
   mutable std::mutex capture_mutex_;
   std::ofstream capture_stream_;
   std::ifstream replay_stream_;
-  bool replay_mode_ = false;
+  bool replay_mode_ = false;  // set in the constructor only
+  std::vector<std::string> local_addresses_;  // written only while no worker runs
 
   std::thread recv_thread_;
   std::thread beat_thread_;

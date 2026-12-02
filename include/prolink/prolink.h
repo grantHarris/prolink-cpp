@@ -273,9 +273,12 @@ class Session {
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  /// Open sockets and start background threads.
+  /// Open sockets and start background threads. Starting a session that stopped by itself (for
+  /// example when a replay file ends) starts it again.
   bool Start();
-  /// Stop background threads and close sockets.
+  /// Stop background threads and close sockets. Returns promptly. From inside a callback it only
+  /// ends the loops; the owner's Stop() or the destructor finishes the job. Never destroy a
+  /// Session from inside one of its own callbacks.
   void Stop();
 
   /// Set callback invoked for each parsed beat packet.

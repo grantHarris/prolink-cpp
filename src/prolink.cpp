@@ -115,7 +115,7 @@ constexpr uint32_t kMaxUint32 = 0xffffffff;
 constexpr size_t kKeepAlivePacketSize = 0x36;
 
 // Forward declarations
-void LogError(const std::string& message, const Config* config);
+bool LogError(const std::string& message, const Config* config);
 
 // Read big-endian integers from packet bytes.
 uint16_t ReadBe16(const uint8_t* data, size_t offset) {
@@ -681,21 +681,28 @@ std::string AddrToString(const sockaddr_in& addr) {
   return {};
 }
 
-void LogError(const std::string& message, const Config* config) {
+// Gives `message` to the log callback, or to stderr. False when the callback threw: it runs on
+// worker threads too, where an exception would end the process.
+bool LogError(const std::string& message, const Config* config) {
   if (config && config->log_callback) {
-    config->log_callback(message);
-    return;
+    try {
+      config->log_callback(message);
+    } catch (...) {
+      return false;
+    }
+    return true;
   }
   std::cerr << "[prolink] " << message << std::endl;
+  return true;
 }
 
-void LogCallbackError(const char* name, const Config* config) {
+bool LogCallbackError(const char* name, const Config* config) {
   std::string message = "callback threw exception: ";
   message += name;
-  LogError(message, config);
+  return LogError(message, config);
 }
 
-void LogSendError(const char* packet_type, ssize_t result, size_t expected,
+bool LogSendError(const char* packet_type, ssize_t result, size_t expected,
                   const Config* config) {
   std::ostringstream oss;
   if (result < 0) {
@@ -705,9 +712,9 @@ void LogSendError(const char* packet_type, ssize_t result, size_t expected,
     oss << "Partial send of " << packet_type << " packet: " << result
         << " of " << expected << " bytes";
   } else {
-    return;
+    return true;
   }
-  LogError(oss.str(), config);
+  return LogError(oss.str(), config);
 }
 
 }  // namespace
@@ -837,18 +844,25 @@ struct Session::Impl {
   }
 
   bool Start() {
+    if (OnWorkerThread()) {
+      // A worker cannot start its own session: it would join itself, or wait for the lock that the
+      // owner's Stop() holds while it joins this worker.
+      SetStartError("Start() was called from a callback; call it from another thread");
+      Log(GetLastError());
+      return false;
+    }
     bool started = false;
     std::string error;
     {
       std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
       started = StartLocked();
       if (!started) {
-        error = start_error_;
+        error = GetLastError();
       }
     }
     // Log after the lock is released: a log callback may call Stop().
     if (!started) {
-      LogError(error, &config_);
+      Log(error);
     }
     return started;
   }
@@ -862,10 +876,10 @@ struct Session::Impl {
       StopLocked();  // it stopped by itself (a replay ended): join, then start again
     }
     running_ = true;
-    start_error_.clear();
+    SetStartError("");
     std::string error;
     if (!config_.Validate(&error)) {
-      start_error_ = error;
+      SetStartError(error);
       running_ = false;
       return false;
     }
@@ -876,7 +890,7 @@ struct Session::Impl {
     if (!config_.replay_file.empty()) {
       replay_stream_.open(config_.replay_file, std::ios::binary | std::ios::in);
       if (!replay_stream_) {
-        start_error_ = "failed to open replay file: " + config_.replay_file;
+        SetStartError("failed to open replay file: " + config_.replay_file);
         running_ = false;
         return false;
       }
@@ -885,7 +899,7 @@ struct Session::Impl {
       capture_stream_.open(config_.capture_file,
                            std::ios::binary | std::ios::out | std::ios::trunc);
       if (!capture_stream_) {
-        start_error_ = "failed to open capture file: " + config_.capture_file;
+        SetStartError("failed to open capture file: " + config_.capture_file);
         running_ = false;
         replay_stream_.close();
         return false;
@@ -894,14 +908,14 @@ struct Session::Impl {
     const uint16_t beat_port = replay_mode_ ? 0 : kBeatPort;
     const uint16_t status_port = replay_mode_ ? 0 : kStatusPort;
     if (!beat_socket_.Open(beat_port, config_.bind_address, true, config_.share_ports)) {
-      start_error_ = beat_socket_.last_error();
+      SetStartError(beat_socket_.last_error());
       running_ = false;
       capture_stream_.close();
       replay_stream_.close();
       return false;
     }
     if (!status_socket_.Open(status_port, config_.bind_address, true, config_.share_ports)) {
-      start_error_ = status_socket_.last_error();
+      SetStartError(status_socket_.last_error());
       beat_socket_.Close();
       running_ = false;
       capture_stream_.close();
@@ -910,7 +924,7 @@ struct Session::Impl {
     }
     if (!replay_mode_) {
       if (!device_socket_.Open(kAnnouncePort, config_.bind_address, true, config_.share_ports)) {
-        start_error_ = device_socket_.last_error();
+        SetStartError(device_socket_.last_error());
         status_socket_.Close();
         beat_socket_.Close();
         running_ = false;
@@ -920,7 +934,7 @@ struct Session::Impl {
       }
     }
     if (!announce_socket_.Open(0, config_.bind_address, true, false)) {
-      start_error_ = announce_socket_.last_error();
+      SetStartError(announce_socket_.last_error());
       device_socket_.Close();
       status_socket_.Close();
       beat_socket_.Close();
@@ -954,11 +968,11 @@ struct Session::Impl {
         PruneLoop();
       });
     } catch (const std::exception& ex) {
-      start_error_ = std::string("thread start failed: ") + ex.what();
+      SetStartError(std::string("thread start failed: ") + ex.what());
       StopLocked();
       return false;
     } catch (...) {
-      start_error_ = "thread start failed: unknown error";
+      SetStartError("thread start failed: unknown error");
       StopLocked();
       return false;
     }
@@ -1116,7 +1130,13 @@ struct Session::Impl {
   }
 
   std::string GetLastError() const {
+    std::lock_guard<std::mutex> lock(error_mutex_);
     return start_error_;
+  }
+
+  void SetStartError(std::string error) {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    start_error_ = std::move(error);
   }
 
   SessionMetrics GetMetrics() const {
@@ -1139,15 +1159,26 @@ struct Session::Impl {
     uint8_t beat_within_bar = 1;
   };
 
+  // Logs through the log callback; a callback that throws counts as a callback exception.
+  void Log(const std::string& message) {
+    if (!LogError(message, &config_)) {
+      metrics_.callback_exceptions.fetch_add(1);
+    }
+  }
+
   void RecordCallbackException(const char* name) {
     metrics_.callback_exceptions.fetch_add(1);
-    LogCallbackError(name, &config_);
+    if (!LogCallbackError(name, &config_)) {
+      metrics_.callback_exceptions.fetch_add(1);
+    }
   }
 
   void RecordSendResult(const char* packet_type, ssize_t result, size_t expected) {
     if (result < 0 || static_cast<size_t>(result) != expected) {
       metrics_.send_errors.fetch_add(1);
-      LogSendError(packet_type, result, expected, &config_);
+      if (!LogSendError(packet_type, result, expected, &config_)) {
+        metrics_.callback_exceptions.fetch_add(1);
+      }
       return;
     }
     metrics_.packets_sent.fetch_add(1);
@@ -1193,7 +1224,7 @@ struct Session::Impl {
       return false;
     }
     if (length > kMaxReplayPacketSize) {
-      LogError("Replay packet too large, aborting", &config_);
+      Log("Replay packet too large, aborting");
       return false;
     }
     std::vector<uint8_t> data(length);
@@ -1346,7 +1377,7 @@ struct Session::Impl {
         if (!running_) {
           return;
         }
-        LogError("RecvLoop: no valid sockets, stopping", &config_);
+        Log("RecvLoop: no valid sockets, stopping");
         RequestStop();
         return;
       }
@@ -1399,7 +1430,7 @@ struct Session::Impl {
       uint64_t timestamp = 0;
       std::vector<uint8_t> packet;
       if (!ReadReplayPacket(&timestamp, &packet)) {
-        LogError("Replay file exhausted, stopping", &config_);
+        Log("Replay file exhausted, stopping");
         RequestStop();
         return;
       }
@@ -1464,6 +1495,7 @@ struct Session::Impl {
       }
     }
     bool should_request_new_master = false;
+    bool log_master_changed = false;
     uint8_t request_target = 0;
     if (info.is_master) {
       const auto now = std::chrono::steady_clock::now();
@@ -1476,7 +1508,7 @@ struct Session::Impl {
           master_request_time_ = std::chrono::steady_clock::time_point{};
           master_request_start_time_ = std::chrono::steady_clock::time_point{};
         } else {
-          LogError("Master changed during handoff request, restarting", &config_);
+          log_master_changed = true;
           requesting_master_from_ = info.device_number;
           master_request_attempts_ = 1;
           master_request_time_ = now;
@@ -1498,6 +1530,10 @@ struct Session::Impl {
         state_.synced = true;
         last_sent_beat_ = 0;
       }
+    }
+    // Log and send after the lock is released: a log callback may call Stop().
+    if (log_master_changed) {
+      Log("Master changed during handoff request, restarting");
     }
     if (should_request_new_master) {
       SendMasterHandoffRequestInternal(request_target);
@@ -1895,9 +1931,8 @@ struct Session::Impl {
   std::optional<sockaddr_in> CommandAddress(uint8_t device, const char* what) {
     const auto ip = LookupDeviceIp(device);
     if (!ip) {
-      LogError(std::string(what) + " not sent: device " + std::to_string(device) +
-                   " has no known address",
-               &config_);
+      Log(std::string(what) + " not sent: device " + std::to_string(device) +
+          " has no known address");
       return std::nullopt;
     }
     return MakeSockaddr(*ip, kBeatPort);
@@ -2102,6 +2137,7 @@ struct Session::Impl {
   StatusCallback status_cb_;
   DeviceCallback device_cb_;
   DeviceEventCallback device_event_cb_;
+  mutable std::mutex error_mutex_;  // guards start_error_
   std::string start_error_;
   SessionMetricsAtomic metrics_;
 

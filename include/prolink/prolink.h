@@ -225,7 +225,8 @@ struct Config {
   /// If true, align local clock to the current tempo master.
   bool follow_master = false;
 
-  /// Optional log callback (defaults to stderr).
+  /// Optional log callback (defaults to stderr). It runs on the session's threads too. An
+  /// exception from it is caught and counted in SessionMetrics::callback_exceptions.
   LogCallback log_callback;
 
   /// Optional packet capture file (binary).
@@ -279,7 +280,8 @@ class Session {
   Session& operator=(const Session&) = delete;
 
   /// Open sockets and start background threads. Starting a session that stopped by itself (for
-  /// example when a replay file ends) starts it again.
+  /// example when a replay file ends) starts it again. Start() from a callback returns false: call
+  /// it from another thread. GetLastError() gives the reason for a false return.
   bool Start();
   /// Stop background threads and close sockets. Returns promptly. From inside a callback it only
   /// ends the loops; the owner's Stop() or the destructor finishes the job. Never destroy a

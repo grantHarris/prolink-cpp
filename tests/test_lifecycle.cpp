@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -141,6 +142,100 @@ TEST(LifecycleTest, ConcurrentStopsAreSafe) {
   a.join();
   b.join();
   SUCCEED();
+}
+
+}  // namespace
+
+namespace {
+
+std::vector<uint8_t> MasterStatus(uint8_t device) {
+  return prolink::test::BuildStatusPacket(device, "CDJ-3000", 12000, prolink::kNeutralPitch, 10,
+                                          1, /*is_master=*/true, /*is_synced=*/true,
+                                          /*is_playing=*/true, 0xff);
+}
+
+// The receive thread logs "Master changed during handoff request". A log callback that calls Stop()
+// then must not find a session lock held.
+TEST(LifecycleDeathTest, ALogCallbackThatStopsDuringAMasterChangeDoesNotDeadlock) {
+  const auto path = WriteCapture("prolink_master_change.bin",
+                                 {{1, MasterStatus(2)}, {300'001, MasterStatus(3)}});
+  EXPECT_EXIT(
+      {
+        alarm(5);
+        prolink::Config config = ReplayConfig(path);
+        prolink::Session* self = nullptr;
+        config.log_callback = [&](const std::string& line) {
+          if (self && line.find("Master changed") != std::string::npos) self->Stop();
+        };
+        prolink::Session session{config};
+        self = &session;
+        if (!session.Start()) std::exit(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // device 2 is master
+        session.RequestMasterRole();  // ask device 2 (no address known: nothing is sent)
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));  // device 3 becomes master
+        session.Stop();
+        std::exit(0);
+      },
+      testing::ExitedWithCode(0), "");
+}
+
+// Every other callback is caught when it throws. A log callback that throws on a worker thread
+// (here at the end of the replay) must not end the process.
+TEST(LifecycleDeathTest, ALogCallbackThatThrowsOnAWorkerDoesNotAbort) {
+  const auto path = WriteCapture("prolink_log_throws.bin", {{1, Beat()}});
+  EXPECT_EXIT(
+      {
+        prolink::Config config = ReplayConfig(path);
+        config.log_callback = [](const std::string&) { throw std::runtime_error("log full"); };
+        prolink::Session session{config};
+        if (!session.Start()) std::exit(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        session.Stop();
+        std::exit(session.GetMetrics().callback_exceptions > 0 ? 0 : 3);
+      },
+      testing::ExitedWithCode(0), "");
+}
+
+// Start() from a callback cannot work: the worker would join itself, or wait for the lock that
+// the owner's Stop() holds while it joins that worker. It must fail with an error, not throw.
+TEST(LifecycleTest, StartFromACallbackFailsWithAnError) {
+  const auto path = WriteCapture("prolink_start_in_callback.bin", {{1, Beat()}, {2, Beat()}});
+  prolink::Session session{ReplayConfig(path)};
+  std::atomic<int> outcome{0};  // 1 true, 2 false, 3 threw
+  session.SetBeatCallback([&](const prolink::BeatInfo&) {
+    if (outcome != 0) return;
+    session.Stop();
+    try {
+      outcome = session.Start() ? 1 : 2;
+    } catch (...) {
+      outcome = 3;
+    }
+  });
+  ASSERT_TRUE(session.Start());
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  session.Stop();
+  EXPECT_EQ(outcome.load(), 2);
+  EXPECT_NE(session.GetLastError().find("callback"), std::string::npos) << session.GetLastError();
+}
+
+TEST(LifecycleDeathTest, StartFromACallbackDuringOwnerStopDoesNotDeadlock) {
+  const auto path = WriteCapture("prolink_start_vs_stop.bin", {{1, Beat()}});
+  EXPECT_EXIT(
+      {
+        alarm(5);
+        prolink::Session session{ReplayConfig(path)};
+        std::atomic<bool> entered{false};
+        session.SetBeatCallback([&](const prolink::BeatInfo&) {
+          entered = true;
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the owner stops
+          session.Start();
+        });
+        if (!session.Start()) std::exit(2);
+        while (!entered) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        session.Stop();
+        std::exit(0);
+      },
+      testing::ExitedWithCode(0), "");
 }
 
 }  // namespace

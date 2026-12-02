@@ -114,6 +114,8 @@ constexpr size_t kStatusMinimumSize = 0xc8;
 constexpr uint16_t kMaxUint16 = 0xffff;
 constexpr uint32_t kMaxUint32 = 0xffffffff;
 constexpr size_t kKeepAlivePacketSize = 0x36;
+// The longest wait between two replayed packets (60 s).
+constexpr uint64_t kMaxReplayGapUs = 60'000'000;
 
 // Forward declarations
 bool LogError(const std::string& message, const Config* config);
@@ -1449,7 +1451,8 @@ struct Session::Impl {
         return;
       }
       if (last_timestamp != 0 && timestamp >= last_timestamp) {
-        const uint64_t delta_us = timestamp - last_timestamp;
+        // A corrupt capture can hold any gap: cap it, or the conversion to a sleep overflows.
+        const uint64_t delta_us = std::min<uint64_t>(timestamp - last_timestamp, kMaxReplayGapUs);
         if (!SleepFor(std::chrono::microseconds(delta_us))) {
           return;
         }
@@ -1562,14 +1565,15 @@ struct Session::Impl {
       master_request_attempts_ = 0;
       master_request_start_time_ = std::chrono::steady_clock::time_point{};
     }
-    if (handoff_to_device_ != 0xff && info.device_number == handoff_to_device_ &&
-        info.is_master) {
+    if (info.is_master) {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      state_.master = false;
-      handoff_to_device_ = 0xff;
-      master_request_time_ = std::chrono::steady_clock::time_point{};
-      master_request_attempts_ = 0;
-      master_request_start_time_ = std::chrono::steady_clock::time_point{};
+      if (handoff_to_device_ != 0xff && info.device_number == handoff_to_device_) {
+        state_.master = false;
+        handoff_to_device_ = 0xff;
+        master_request_time_ = std::chrono::steady_clock::time_point{};
+        master_request_attempts_ = 0;
+        master_request_start_time_ = std::chrono::steady_clock::time_point{};
+      }
     }
   }
 

@@ -239,3 +239,39 @@ TEST(LifecycleDeathTest, StartFromACallbackDuringOwnerStopDoesNotDeadlock) {
 }
 
 }  // namespace
+
+namespace {
+
+// A corrupt capture can hold a gap of thousands of years between two packets. Converting it to a
+// sleep overflowed (undefined behaviour; the next packet sometimes came at once). The gap is now
+// capped, so the next packet does not come within the test.
+TEST(LifecycleTest, AHugeReplayGapIsCapped) {
+  const auto path =
+      WriteCapture("prolink_replay_overflow.bin", {{1, Beat()}, {1 + (1ull << 62), Beat()}});
+  std::atomic<int> beats{0};
+  prolink::Session session{ReplayConfig(path)};
+  session.SetBeatCallback([&](const prolink::BeatInfo&) { ++beats; });
+  ASSERT_TRUE(session.Start());
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  session.Stop();
+  EXPECT_EQ(beats.load(), 1);
+}
+
+// The receive thread read the handoff target without the state lock while SetMaster() wrote it.
+// Run under ThreadSanitizer.
+TEST(LifecycleTest, TheHandoffTargetIsReadUnderTheStateLock) {
+  prolink::Config config;
+  config.send_beats = config.send_status = config.send_announces = false;
+  prolink::Session session{config};
+  std::atomic<bool> done{false};
+  std::thread receiver([&] {
+    const auto packet = MasterStatus(3);
+    while (!done) prolink::test::InjectPacket(session, packet, "");
+  });
+  for (int i = 0; i < 20000; ++i) session.SetMaster((i & 1) != 0);
+  done = true;
+  receiver.join();
+  SUCCEED();
+}
+
+}  // namespace

@@ -1497,6 +1497,17 @@ struct Session::Impl {
     }
   }
 
+  // `device` is no longer the tempo master (it said so, or it left). Call under state_mutex_.
+  void ForgetMasterLocked(uint8_t device) {
+    if (master_status_.has_value() && master_status_->device_number == device) {
+      master_status_.reset();
+    }
+    if (master_device_number_ == device) {
+      master_device_number_ = 0;
+      master_beat_number_ = 0;
+    }
+  }
+
   // Handle an incoming status packet (updates tempo master state).
   void HandleStatus(const StatusInfo& info) {
     StatusCallback cb_copy;
@@ -1551,6 +1562,10 @@ struct Session::Impl {
     // Log and send after the lock is released: a log callback may call Stop().
     if (log_master_changed) {
       Log("Master changed during handoff request, restarting");
+    }
+    if (!info.is_master) {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      ForgetMasterLocked(info.device_number);
     }
     if (should_request_new_master) {
       SendMasterHandoffRequestInternal(request_target);
@@ -1692,6 +1707,12 @@ struct Session::Impl {
         } else {
           ++it;
         }
+      }
+    }
+    if (!expired.empty()) {  // after devices_mutex_: the locks are taken one at a time
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      for (const auto& device : expired) {
+        ForgetMasterLocked(device.device_number);
       }
     }
     DeviceEventCallback dev_event_cb_copy;

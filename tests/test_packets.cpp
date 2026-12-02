@@ -83,3 +83,30 @@ TEST(PacketLayoutTest, MasterHandoffResponseOffsets) {
   EXPECT_EQ(packet[0x27], device);
   EXPECT_EQ(packet[0x2b], 0x01);
 }
+
+// The bytes that no field overwrites must match a beat packet captured from a CDJ-3000:
+// 0x40-0x53 are 0xff padding, 0x54 is the high byte of the pitch, 0x58-0x59 and 0x5d-0x5e
+// are zero.
+TEST(PacketLayoutTest, BeatPacketFixedBytesMatchACdj3000) {
+  const uint8_t device = 0x03;
+  const auto packet = prolink::test::BuildBeatPacket(device, "CDJ-3000", 12801, 0x0fe353, 1,
+                                                     469, 1877);
+
+  ASSERT_EQ(packet.size(), 0x60);
+  ExpectHeader(packet);
+  EXPECT_EQ(packet[0x0a], 0x28);
+  EXPECT_EQ(packet[0x1f], 0x01);
+  EXPECT_EQ(packet[0x20], 0x00);
+  EXPECT_EQ(packet[0x21], device);
+  EXPECT_EQ(packet[0x22], 0x00);
+  EXPECT_EQ(packet[0x23], 0x3c);
+  for (size_t i = 0x40; i <= 0x53; ++i) {
+    EXPECT_EQ(packet[i], 0xff) << "offset 0x" << std::hex << i;
+  }
+  EXPECT_EQ(packet[0x54], 0x00);
+  EXPECT_EQ(packet[0x58], 0x00);
+  EXPECT_EQ(packet[0x59], 0x00);
+  EXPECT_EQ(packet[0x5d], 0x00);
+  EXPECT_EQ(packet[0x5e], 0x00);
+  EXPECT_EQ(packet[0x5f], device);
+}

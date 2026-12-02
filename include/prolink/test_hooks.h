@@ -37,6 +37,7 @@ class BeatClockTester {
                          std::chrono::steady_clock::time_point when);
   void AlignToBeatWithinBar(uint8_t beat_within_bar,
                             std::chrono::steady_clock::time_point when);
+  void AlignToBeat(std::chrono::steady_clock::time_point when);
   BeatClockSnapshot Snapshot(std::chrono::steady_clock::time_point now) const;
 
  private:
@@ -99,6 +100,13 @@ void PruneDevices(Session& session,
                   std::chrono::steady_clock::time_point now);
 
 size_t GetDeviceRecordCount(Session& session);
+// Hands `data` to the session as if it arrived from `from_ip`.
+void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std::string& from_ip);
+// The same, as if it arrived on `port` (50000, 50001 or 50002).
+void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                        const std::string& from_ip, uint16_t port);
+// Whether the session currently reports itself as tempo master.
+bool IsLocalMaster(Session& session);
 
 }  // namespace test
 #endif

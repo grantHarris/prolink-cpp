@@ -55,3 +55,21 @@ TEST(DeviceTrackingTest, ExpiredDevicesPruned) {
   prolink::test::PruneDevices(session, now);
   EXPECT_EQ(prolink::test::GetDeviceRecordCount(session), 0u);
 }
+
+// A CDJ-3000 can send a second keep-alive as an NXS-GW gateway (device 25). It is a presence
+// signal, not a device.
+TEST(DeviceTrackingTest, AnNxsGwKeepAliveIsNotADevice) {
+  prolink::Config config;
+  prolink::Session session(config);
+
+  std::vector<prolink::DeviceEvent> events;
+  session.SetDeviceEventCallback([&](const prolink::DeviceEvent& event) {
+    events.push_back(event);
+  });
+
+  const std::array<uint8_t, 6> mac = {0, 1, 2, 3, 4, 5};
+  prolink::test::InjectKeepAlive(session, 0x19, 0x01, "NXS-GW", "192.168.0.2", mac);
+
+  EXPECT_TRUE(events.empty());
+  EXPECT_EQ(prolink::test::GetDeviceRecordCount(session), 0u);
+}

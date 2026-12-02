@@ -57,3 +57,20 @@ TEST(BeatClockTest, TempoZeroDefaultsTo120) {
   const auto snapshot = clock.Snapshot(now);
   EXPECT_NEAR(snapshot.tempo_bpm, 120.0, 0.1);
 }
+
+// A beat with no bar position (an unanalyzed track) still sets the phase: the clock counts on from
+// the beat nearest to its arrival instead of free-running.
+TEST(BeatClockTest, ABeatWithNoBarPositionStillSetsThePhase) {
+  prolink::test::BeatClockTester clock(4);
+  clock.SetTempo(120.0);  // 500 ms a beat
+  clock.SetPlaying(true);
+  const auto t0 = std::chrono::steady_clock::now();
+  clock.AlignToBeatNumber(5, 1, t0);
+  // The master's beat arrives 700 ms later: our clock was 200 ms behind.
+  const auto t1 = t0 + std::chrono::milliseconds(700);
+  clock.AlignToBeat(t1);
+  // 350 ms after that beat we are still in it (beat 6). Free-running from t0 would say beat 7.
+  const auto snapshot = clock.Snapshot(t1 + std::chrono::milliseconds(350));
+  EXPECT_EQ(snapshot.beat, 6u);
+  EXPECT_EQ(snapshot.beat_within_bar, 2);
+}

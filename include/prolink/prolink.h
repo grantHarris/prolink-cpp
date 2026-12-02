@@ -28,6 +28,10 @@ void SetDeviceLastSeen(Session& session,
 void PruneDevices(Session& session,
                   std::chrono::steady_clock::time_point now);
 size_t GetDeviceRecordCount(Session& session);
+void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std::string& from_ip);
+void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                        const std::string& from_ip, uint16_t port);
+bool IsLocalMaster(Session& session);
 }  // namespace test
 #endif
 
@@ -120,7 +124,8 @@ struct BeatInfo {
   uint32_t bpm = 0;
   /// Raw pitch value (0x000000 to 0x200000, neutral at 0x100000).
   uint32_t pitch = kNeutralPitch;
-  /// Beat within the bar (1-4) as reported by the device.
+  /// Beat within the bar, 1-4, or 0 when the sender does not know it (no analyzed track, or a
+  /// mixer). Never treat 0 as a downbeat.
   uint8_t beat_within_bar = 0;
   /// Time to next beat in ms at normal speed.
   uint32_t next_beat_ms = 0;
@@ -145,7 +150,8 @@ struct StatusInfo {
   uint32_t pitch = kNeutralPitch;
   /// Absolute beat number within the track, if known.
   std::optional<uint32_t> beat;  // absolute beat number
-  /// Beat within the bar (1-4) as reported by the device.
+  /// Beat within the bar, 1-4, or 0 when the sender does not know it (no analyzed track, or a
+  /// mixer). Never treat 0 as a downbeat.
   uint8_t beat_within_bar = 0;
   /// Device number being handed the master role, or 0xff if none.
   uint8_t master_handoff_to = 0xff;
@@ -232,10 +238,16 @@ struct Config {
   /// Maximum number of handoff retries before giving up (includes first request).
   int master_request_max_retries = 3;
 
-  /// Device timeout for discovery pruning.
-  std::chrono::milliseconds device_timeout{4000};
+  /// Device timeout for discovery pruning. Players and the DJM-900NXS2 send a keep-alive about
+  /// every 2 s; at 4 s a DJM-900NXS2 dropped out over Wi-Fi.
+  std::chrono::milliseconds device_timeout{10000};
   /// How often to check for device expiry.
   std::chrono::milliseconds device_prune_interval{1000};
+
+  /// Share ports 50000-50002 with other apps on this host (SO_REUSEADDR and SO_REUSEPORT). Off by
+  /// default, so a second app fails to start instead of silently sharing: with a shared port the
+  /// OS gives each unicast status packet to only one of the apps.
+  bool share_ports = false;
 
   /**
    * Validate configuration values.
@@ -264,9 +276,12 @@ class Session {
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  /// Open sockets and start background threads.
+  /// Open sockets and start background threads. Starting a session that stopped by itself (for
+  /// example when a replay file ends) starts it again.
   bool Start();
-  /// Stop background threads and close sockets.
+  /// Stop background threads and close sockets. Returns promptly. From inside a callback it only
+  /// ends the loops; the owner's Stop() or the destructor finishes the job. Never destroy a
+  /// Session from inside one of its own callbacks.
   void Stop();
 
   /// Set callback invoked for each parsed beat packet.
@@ -328,6 +343,11 @@ class Session {
   friend void test::PruneDevices(Session& session,
                                  std::chrono::steady_clock::time_point now);
   friend size_t test::GetDeviceRecordCount(Session& session);
+  friend void test::InjectPacket(Session& session, const std::vector<uint8_t>& data,
+                                 const std::string& from_ip);
+  friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                                       const std::string& from_ip, uint16_t port);
+  friend bool test::IsLocalMaster(Session& session);
 #endif
 };
 

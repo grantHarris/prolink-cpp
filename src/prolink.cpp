@@ -102,6 +102,7 @@ constexpr uint8_t kStatusFlagMaster = 0x20;
 constexpr uint8_t kStatusFlagSynced = 0x10;
 constexpr uint8_t kStatusFlagPlaying = 0x40;
 
+constexpr uint8_t kFirstMixerDeviceNumber = 0x21;
 constexpr size_t kBeatPacketSize = 96;
 constexpr size_t kStatusMinimumSize = 0xc8;
 
@@ -260,7 +261,8 @@ class UdpSocket {
   UdpSocket() = default;
   ~UdpSocket() { Close(); }
 
-  bool Open(uint16_t port, const std::string& bind_address, bool allow_broadcast) {
+  bool Open(uint16_t port, const std::string& bind_address, bool allow_broadcast,
+            bool share_port) {
     if (fd_ >= 0) {
       return true;
     }
@@ -269,11 +271,18 @@ class UdpSocket {
       last_error_ = "socket() failed: " + std::string(std::strerror(errno));
       return false;
     }
-    int reuse = 1;
-    if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
-      last_error_ = "setsockopt(SO_REUSEADDR) failed: " + std::string(std::strerror(errno));
-      Close();
-      return false;
+    // Both options follow share_port: on Linux, SO_REUSEADDR alone lets two UDP sockets bind one
+    // port, and the OS then gives each unicast packet to only one of them.
+    if (share_port) {
+      int reuse = 1;
+      if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+        last_error_ = "setsockopt(SO_REUSEADDR) failed: " + std::string(std::strerror(errno));
+        Close();
+        return false;
+      }
+#ifdef SO_REUSEPORT
+      ::setsockopt(fd_, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
     }
     if (allow_broadcast) {
       int broadcast = 1;
@@ -367,6 +376,18 @@ class BeatClock {
     anchor_time_ = when;
   }
 
+  // A beat starts at `when`, but its bar position is unknown: count on from the beat nearest to
+  // `when`, so the phase follows the sender and the bar count keeps going.
+  void AlignToBeat(std::chrono::steady_clock::time_point when) {
+    const double interval_ms = 60000.0 / tempo_bpm_;
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(when - anchor_time_).count();
+    if (playing_ && elapsed_ms > 0) {
+      anchor_beat_ += static_cast<uint32_t>(std::lround(elapsed_ms / interval_ms));
+    }
+    anchor_time_ = when;
+  }
+
   BeatSnapshot Snapshot(std::chrono::steady_clock::time_point now) const {
     BeatSnapshot snapshot;
     snapshot.tempo_bpm = tempo_bpm_;
@@ -418,6 +439,12 @@ class BeatClock {
 };
 
 // Parse a beat packet (0x60 bytes) into BeatInfo.
+// Bars in Pro DJ Link are always 4 beats. A player reports 0 when it does not know the bar position
+// (no analyzed track loaded); a value outside 1-4 is treated the same, never as a downbeat.
+uint8_t KnownBeatWithinBar(uint8_t raw) {
+  return (raw >= 1 && raw <= 4) ? raw : 0;
+}
+
 bool ParseBeat(const uint8_t* data, size_t length, BeatInfo* out) {
   if (!out || length < kBeatPacketSize || !HasHeader(data, length)) {
     return false;
@@ -430,10 +457,10 @@ bool ParseBeat(const uint8_t* data, size_t length, BeatInfo* out) {
   out->device_number = data[kOffsetDeviceNumber];
   out->pitch = ReadBe24(data, kOffsetBeatPitch);
   out->bpm = ReadBe16(data, kOffsetBeatBpm);
-  out->beat_within_bar = data[kOffsetBeatWithinBar];
-  // Sanitize beat_within_bar to valid range (1-8, common values are 1-4)
-  if (out->beat_within_bar < 1 || out->beat_within_bar > 8) {
-    out->beat_within_bar = 1;
+  out->beat_within_bar = KnownBeatWithinBar(data[kOffsetBeatWithinBar]);
+  // A mixer (device 33 and up) counts beats but has no beat grid, so its bar position means nothing.
+  if (out->device_number >= kFirstMixerDeviceNumber) {
+    out->beat_within_bar = 0;
   }
   out->next_beat_ms = ReadBe32(data, kOffsetBeatNext);
   out->next_bar_ms = ReadBe32(data, kOffsetBeatNextBar);
@@ -464,11 +491,7 @@ bool ParseStatus(const uint8_t* data, size_t length, StatusInfo* out) {
     out->beat = raw_beat;
   }
   out->pitch = ReadBe24(data, kOffsetStatusPitch);
-  out->beat_within_bar = data[kOffsetStatusBeatWithinBar];
-  // Sanitize beat_within_bar to valid range (1-8, common values are 1-4)
-  if (out->beat_within_bar < 1 || out->beat_within_bar > 8) {
-    out->beat_within_bar = 1;
-  }
+  out->beat_within_bar = KnownBeatWithinBar(data[kOffsetStatusBeatWithinBar]);
   if (length > kOffsetStatusMasterHandoff) {
     out->master_handoff_to = data[kOffsetStatusMasterHandoff];
   } else {
@@ -499,13 +522,16 @@ uint32_t PitchFromPercent(double percent) {
 // Beat payload template based on observed packets (see Analysis.tex beat packet layout).
 // Fields at offsets documented above are overwritten before sending.
 const std::vector<uint8_t>& BeatPayloadTemplate() {
+  // The fixed bytes match a CDJ-3000 capture: payload 0x34 (packet 0x53) is the last 0xff of the
+  // padding, payload 0x35 (packet 0x54) is the zero high byte of the pitch, and payload 0x3f
+  // (packet 0x5e) is zero.
   static const std::vector<uint8_t> payload = {
-      0x01, 0x00, 0x0d, 0x00, 0x3c, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02,
+      0x01, 0x00, 0x00, 0x00, 0x3c, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02,
       0x02, 0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x20, 0x20, 0x20,
       0x20, 0x08, 0x08, 0x08, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
       0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-      0xff, 0xff, 0xff, 0xff, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-      0x0b, 0x00, 0x00, 0x0d, 0x00};
+      0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00};
   return payload;
 }
 
@@ -549,6 +575,25 @@ struct KeepAliveInfo {
 };
 
 // Parse a keep-alive packet (type 0x06) from port 50000.
+// Which port each packet type comes on. A type means different things on different ports: 0x0a on
+// 50000 is a startup hello, not a CDJ status. Port 0 (a replay, an injected packet) accepts any
+// type.
+bool ExpectedOnPort(uint8_t type, uint16_t port) {
+  switch (port) {
+    case kAnnouncePort:
+      return type == static_cast<uint8_t>(PacketType::kDeviceKeepAlive);
+    case kBeatPort:
+      return type == static_cast<uint8_t>(PacketType::kBeat) ||
+             type == static_cast<uint8_t>(PacketType::kSyncControl) ||
+             type == static_cast<uint8_t>(PacketType::kMasterHandoffRequest) ||
+             type == static_cast<uint8_t>(PacketType::kMasterHandoffResponse);
+    case kStatusPort:
+      return type == static_cast<uint8_t>(PacketType::kCdjStatus);
+    default:
+      return true;
+  }
+}
+
 bool ParseKeepAlive(const uint8_t* data, size_t length, KeepAliveInfo* out) {
   if (!out || length < kKeepAlivePacketSize || !HasHeader(data, length)) {
     return false;
@@ -697,6 +742,10 @@ struct SessionMetricsAtomic {
   }
 };
 
+
+// The session whose worker thread this is, or nullptr. Set once when a worker starts.
+static thread_local const void* t_worker_of = nullptr;
+
 struct Session::Impl {
 #ifdef PROLINK_TESTING
   friend void test::InjectKeepAlive(Session& session,
@@ -711,6 +760,11 @@ struct Session::Impl {
   friend void test::PruneDevices(Session& session,
                                  std::chrono::steady_clock::time_point now);
   friend size_t test::GetDeviceRecordCount(Session& session);
+  friend void test::InjectPacket(Session& session, const std::vector<uint8_t>& data,
+                                 const std::string& from_ip);
+  friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                                       const std::string& from_ip, uint16_t port);
+  friend bool test::IsLocalMaster(Session& session);
 #endif
 
   explicit Impl(Config config)
@@ -726,23 +780,46 @@ struct Session::Impl {
   }
 
   bool Start() {
-    if (running_.exchange(true)) {
-      return true;
+    bool started = false;
+    std::string error;
+    {
+      std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+      started = StartLocked();
+      if (!started) {
+        error = start_error_;
+      }
     }
+    // Log after the lock is released: a log callback may call Stop().
+    if (!started) {
+      LogError(error, &config_);
+    }
+    return started;
+  }
+
+  // Start() under lifecycle_mutex_. Never logs or calls back: on failure it sets start_error_.
+  bool StartLocked() {
+    if (started_) {
+      if (running_) {
+        return true;
+      }
+      StopLocked();  // it stopped by itself (a replay ended): join, then start again
+    }
+    running_ = true;
     start_error_.clear();
     std::string error;
     if (!config_.Validate(&error)) {
       start_error_ = error;
-      LogError(error, &config_);
       running_ = false;
       return false;
     }
     replay_mode_ = !config_.replay_file.empty();
+    if (replay_mode_) {  // a replay reads a capture: it must never transmit
+      config_.send_beats = config_.send_status = config_.send_announces = false;
+    }
     if (!config_.replay_file.empty()) {
       replay_stream_.open(config_.replay_file, std::ios::binary | std::ios::in);
       if (!replay_stream_) {
         start_error_ = "failed to open replay file: " + config_.replay_file;
-        LogError(start_error_, &config_);
         running_ = false;
         return false;
       }
@@ -752,7 +829,6 @@ struct Session::Impl {
                            std::ios::binary | std::ios::out | std::ios::trunc);
       if (!capture_stream_) {
         start_error_ = "failed to open capture file: " + config_.capture_file;
-        LogError(start_error_, &config_);
         running_ = false;
         replay_stream_.close();
         return false;
@@ -760,17 +836,15 @@ struct Session::Impl {
     }
     const uint16_t beat_port = replay_mode_ ? 0 : kBeatPort;
     const uint16_t status_port = replay_mode_ ? 0 : kStatusPort;
-    if (!beat_socket_.Open(beat_port, config_.bind_address, true)) {
+    if (!beat_socket_.Open(beat_port, config_.bind_address, true, config_.share_ports)) {
       start_error_ = beat_socket_.last_error();
-      LogError(start_error_, &config_);
       running_ = false;
       capture_stream_.close();
       replay_stream_.close();
       return false;
     }
-    if (!status_socket_.Open(status_port, config_.bind_address, true)) {
+    if (!status_socket_.Open(status_port, config_.bind_address, true, config_.share_ports)) {
       start_error_ = status_socket_.last_error();
-      LogError(start_error_, &config_);
       beat_socket_.Close();
       running_ = false;
       capture_stream_.close();
@@ -778,9 +852,8 @@ struct Session::Impl {
       return false;
     }
     if (!replay_mode_) {
-      if (!device_socket_.Open(kAnnouncePort, config_.bind_address, true)) {
+      if (!device_socket_.Open(kAnnouncePort, config_.bind_address, true, config_.share_ports)) {
         start_error_ = device_socket_.last_error();
-        LogError(start_error_, &config_);
         status_socket_.Close();
         beat_socket_.Close();
         running_ = false;
@@ -789,9 +862,8 @@ struct Session::Impl {
         return false;
       }
     }
-    if (!announce_socket_.Open(0, config_.bind_address, true)) {
+    if (!announce_socket_.Open(0, config_.bind_address, true, false)) {
       start_error_ = announce_socket_.last_error();
-      LogError(start_error_, &config_);
       device_socket_.Close();
       status_socket_.Close();
       beat_socket_.Close();
@@ -800,54 +872,66 @@ struct Session::Impl {
       replay_stream_.close();
       return false;
     }
+    started_ = true;
     try {
-      recv_thread_ = std::thread([this]() { RecvLoop(); });
-      beat_thread_ = std::thread([this]() { BeatLoop(); });
-      status_thread_ = std::thread([this]() { StatusLoop(); });
+      recv_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        RecvLoop();
+      });
+      beat_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        BeatLoop();
+      });
+      status_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        StatusLoop();
+      });
       if (config_.send_announces) {
-        announce_thread_ = std::thread([this]() { AnnounceLoop(); });
+        announce_thread_ = std::thread([this]() {
+          t_worker_of = this;
+          AnnounceLoop();
+        });
       }
-      prune_thread_ = std::thread([this]() { PruneLoop(); });
+      prune_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        PruneLoop();
+      });
     } catch (const std::exception& ex) {
       start_error_ = std::string("thread start failed: ") + ex.what();
-      LogError(start_error_, &config_);
-      running_ = false;
-      Stop();
+      StopLocked();
       return false;
     } catch (...) {
       start_error_ = "thread start failed: unknown error";
-      LogError(start_error_, &config_);
-      running_ = false;
-      Stop();
+      StopLocked();
       return false;
     }
     return true;
   }
 
   void Stop() {
-    if (!running_.exchange(false)) {
+    if (OnWorkerThread()) {
+      // A callback runs on a worker thread, which cannot join itself. Tell the loops to end; the
+      // owner's Stop() or the destructor joins them.
+      RequestStop();
       return;
     }
-    state_cv_.notify_all();
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    StopLocked();
+  }
+
+  // Ends the loops, joins every thread, then closes the sockets the threads were using.
+  void StopLocked() {
+    RequestStop();
+    for (std::thread* thread :
+         {&recv_thread_, &beat_thread_, &status_thread_, &announce_thread_, &prune_thread_}) {
+      if (thread->joinable()) {
+        thread->join();
+      }
+    }
     beat_socket_.Close();
     status_socket_.Close();
     device_socket_.Close();
     announce_socket_.Close();
-    if (recv_thread_.joinable()) {
-      recv_thread_.join();
-    }
-    if (beat_thread_.joinable()) {
-      beat_thread_.join();
-    }
-    if (status_thread_.joinable()) {
-      status_thread_.join();
-    }
-    if (announce_thread_.joinable()) {
-      announce_thread_.join();
-    }
-    if (prune_thread_.joinable()) {
-      prune_thread_.join();
-    }
     {
       std::lock_guard<std::mutex> lock(capture_mutex_);
       if (capture_stream_.is_open()) {
@@ -857,6 +941,32 @@ struct Session::Impl {
     if (replay_stream_.is_open()) {
       replay_stream_.close();
     }
+    started_ = false;
+  }
+
+  // Tells every loop to end and wakes those that wait.
+  void RequestStop() {
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      running_ = false;
+    }
+    state_cv_.notify_all();
+  }
+
+  // True on one of this session's worker threads. Each worker marks itself when it starts, so this
+  // never reads the std::thread objects that Start() assigns and Stop() joins.
+  bool OnWorkerThread() const { return t_worker_of == this; }
+
+  // Waits until `deadline`, or less when Stop() is called. False means stop.
+  bool SleepUntil(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    return !state_cv_.wait_until(lock, deadline, [this]() { return !running_; });
+  }
+
+  template <class Duration>
+  bool SleepFor(Duration duration) {
+    return SleepUntil(std::chrono::steady_clock::now() +
+                      std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration));
   }
 
   void SetBeatCallback(BeatCallback cb) {
@@ -1046,8 +1156,21 @@ struct Session::Impl {
     return true;
   }
 
+  // A packet we sent ourselves: our device number from our own address. The same number from
+  // another host is a real device (rekordbox, another tool) and is kept.
+  bool IsOwnPacket(const uint8_t* data, size_t length, uint8_t type,
+                   const std::string& from) const {
+    if (config_.device_ip.empty() || from != config_.device_ip) {
+      return false;
+    }
+    const size_t offset = type == static_cast<uint8_t>(PacketType::kDeviceKeepAlive)
+                              ? kOffsetKeepAliveDeviceNumber
+                              : kOffsetDeviceNumber;
+    return length > offset && data[offset] == config_.device_number;
+  }
+
   void ProcessPacket(const uint8_t* data, size_t length,
-                     const std::string& addr_string) {
+                     const std::string& addr_string, uint16_t port = 0) {
     if (length < kHeaderSize) {
       RecordParseError();
       return;
@@ -1062,6 +1185,12 @@ struct Session::Impl {
     }
     RecordPacketReceived();
     const uint8_t type = data[kPacketTypeOffset];
+    if (IsOwnPacket(data, length, type, addr_string)) {
+      return;  // our own broadcast, looped back
+    }
+    if (!ExpectedOnPort(type, port)) {
+      return;  // another packet that shares this type byte on another port
+    }
     switch (type) {
       case static_cast<uint8_t>(PacketType::kBeat): {
         BeatInfo info;
@@ -1136,7 +1265,7 @@ struct Session::Impl {
       ReplayLoop();
       return;
     }
-    std::array<uint8_t, 512> buffer{};
+    std::array<uint8_t, kMaxReplayPacketSize> buffer{};  // CDJ-3000 status packets reach 1152 bytes
     while (running_) {
       fd_set readfds;
       FD_ZERO(&readfds);
@@ -1161,7 +1290,7 @@ struct Session::Impl {
           return;
         }
         LogError("RecvLoop: no valid sockets, stopping", &config_);
-        running_ = false;
+        RequestStop();
         return;
       }
       timeval tv{};
@@ -1179,7 +1308,7 @@ struct Session::Impl {
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr));
+          ProcessPacket(buffer.data(), length, AddrToString(addr), kBeatPort);
         }
       }
       if (status_fd >= 0 && FD_ISSET(status_fd, &readfds)) {
@@ -1190,7 +1319,7 @@ struct Session::Impl {
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr));
+          ProcessPacket(buffer.data(), length, AddrToString(addr), kStatusPort);
         }
       }
       if (device_fd >= 0 && FD_ISSET(device_fd, &readfds)) {
@@ -1201,7 +1330,7 @@ struct Session::Impl {
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr));
+          ProcessPacket(buffer.data(), length, AddrToString(addr), kAnnouncePort);
         }
       }
     }
@@ -1214,12 +1343,14 @@ struct Session::Impl {
       std::vector<uint8_t> packet;
       if (!ReadReplayPacket(&timestamp, &packet)) {
         LogError("Replay file exhausted, stopping", &config_);
-        running_ = false;
+        RequestStop();
         return;
       }
       if (last_timestamp != 0 && timestamp >= last_timestamp) {
         const uint64_t delta_us = timestamp - last_timestamp;
-        std::this_thread::sleep_for(std::chrono::microseconds(delta_us));
+        if (!SleepFor(std::chrono::microseconds(delta_us))) {
+          return;
+        }
       }
       last_timestamp = timestamp;
       ProcessPacket(packet.data(), packet.size(), {});
@@ -1251,8 +1382,11 @@ struct Session::Impl {
         master_beat_number_ += 1;
         clock_.AlignToBeatNumber(master_beat_number_, info.beat_within_bar, now);
         last_sent_beat_ = 0;
-      } else {
+      } else if (info.beat_within_bar != 0) {
         clock_.AlignToBeatWithinBar(info.beat_within_bar, now);
+        last_sent_beat_ = 0;
+      } else {  // the master does not know its bar position: follow its phase only
+        clock_.AlignToBeat(now);
         last_sent_beat_ = 0;
       }
     }
@@ -1345,8 +1479,7 @@ struct Session::Impl {
       BeatSnapshot snapshot = clock_.Snapshot(std::chrono::steady_clock::now());
       const auto next_time = snapshot.next_beat_time;
       lock.unlock();
-      std::this_thread::sleep_until(next_time);
-      if (!running_) {
+      if (!SleepUntil(next_time)) {
         return;
       }
       SendBeatInternal();
@@ -1360,8 +1493,9 @@ struct Session::Impl {
         SendStatusInternal();
       }
       MaybeRetryMasterRequest();
-      std::this_thread::sleep_for(
-          std::chrono::milliseconds(config_.status_interval_ms));
+      if (!SleepFor(std::chrono::milliseconds(config_.status_interval_ms))) {
+        return;
+      }
     }
   }
 
@@ -1390,16 +1524,16 @@ struct Session::Impl {
         }
       }
 
-      std::this_thread::sleep_for(
-          std::chrono::milliseconds(config_.announce_interval_ms));
+      if (!SleepFor(std::chrono::milliseconds(config_.announce_interval_ms))) {
+        return;
+      }
     }
   }
 
   // Remove devices that have not been seen within the timeout.
   void PruneLoop() {
     while (running_) {
-      std::this_thread::sleep_for(config_.device_prune_interval);
-      if (!running_) {
+      if (!SleepFor(config_.device_prune_interval)) {
         return;
       }
       RunPrune(std::chrono::steady_clock::now());
@@ -1543,6 +1677,11 @@ struct Session::Impl {
 
   // Update or create a device record from keep-alive packets.
   void UpdateDeviceFromKeepAlive(const KeepAliveInfo& info) {
+    // A CDJ-3000 can also announce itself as an NXS-GW gateway (device 25, name "NXS-GW"). That
+    // keep-alive is a presence signal, not a device.
+    if (info.device_number == 0x19 && info.device_name == "NXS-GW") {
+      return;
+    }
     const auto now = std::chrono::steady_clock::now();
     DeviceInfo snapshot;
     DeviceEventType event_type = DeviceEventType::kSeen;
@@ -1689,6 +1828,19 @@ struct Session::Impl {
     return it->second.info.ip_address;
   }
 
+  // The address of a device we know. A command is never broadcast to every player: with no known
+  // address it is not sent at all.
+  std::optional<sockaddr_in> CommandAddress(uint8_t device, const char* what) {
+    const auto ip = LookupDeviceIp(device);
+    if (!ip) {
+      LogError(std::string(what) + " not sent: device " + std::to_string(device) +
+                   " has no known address",
+               &config_);
+      return std::nullopt;
+    }
+    return MakeSockaddr(*ip, kBeatPort);
+  }
+
   // Build and send a sync control packet to a device.
   void SendSyncControlInternal(uint8_t target_device, SyncCommand command) {
     std::vector<uint8_t> payload(kControlPayloadSize, 0x00);
@@ -1701,10 +1853,9 @@ struct Session::Impl {
     payload[kControlPayloadCommand] = static_cast<uint8_t>(command);
 
     const auto packet = BuildPacket(PacketType::kSyncControl, config_.device_name, payload);
-    const auto target_ip = LookupDeviceIp(target_device);
-    const auto addr = MakeSockaddr(target_ip.value_or(config_.broadcast_address),
-                                   kBeatPort);
-    const ssize_t result = beat_socket_.SendTo(packet, addr);
+    const auto addr = CommandAddress(target_device, "sync control");
+    if (!addr) return;
+    const ssize_t result = beat_socket_.SendTo(packet, *addr);
     RecordSendResult("sync_control", result, packet.size());
   }
 
@@ -1720,10 +1871,9 @@ struct Session::Impl {
 
     const auto packet =
         BuildPacket(PacketType::kMasterHandoffRequest, config_.device_name, payload);
-    const auto target_ip = LookupDeviceIp(target_device);
-    const auto addr = MakeSockaddr(target_ip.value_or(config_.broadcast_address),
-                                   kBeatPort);
-    const ssize_t result = beat_socket_.SendTo(packet, addr);
+    const auto addr = CommandAddress(target_device, "master handoff request");
+    if (!addr) return;
+    const ssize_t result = beat_socket_.SendTo(packet, *addr);
     RecordSendResult("master_handoff_request", result, packet.size());
   }
 
@@ -1776,15 +1926,17 @@ struct Session::Impl {
 
     const auto packet =
         BuildPacket(PacketType::kMasterHandoffResponse, config_.device_name, payload);
-    const auto target_ip = LookupDeviceIp(target_device);
-    const auto addr = MakeSockaddr(target_ip.value_or(config_.broadcast_address),
-                                   kBeatPort);
-    const ssize_t result = beat_socket_.SendTo(packet, addr);
+    const auto addr = CommandAddress(target_device, "master handoff response");
+    if (!addr) return;
+    const ssize_t result = beat_socket_.SendTo(packet, *addr);
     RecordSendResult("master_handoff_response", result, packet.size());
   }
 
   // Respond to an incoming sync control packet.
   void HandleSyncControl(uint8_t sender_device, uint8_t command) {
+    if (!config_.send_status) {
+      return;  // a session that does not act as a player takes no commands
+    }
     switch (command) {
       case static_cast<uint8_t>(SyncCommand::kEnableSync):
         SetSynced(true);
@@ -1803,6 +1955,9 @@ struct Session::Impl {
 
   // Respond to a master handoff request when we are the master.
   void HandleMasterHandoffRequest(uint8_t requester) {
+    if (!config_.send_status) {
+      return;  // a session that sends no status is never master, so it has nothing to hand off
+    }
     bool should_respond = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1872,6 +2027,10 @@ struct Session::Impl {
 
   Config config_;
   std::atomic<bool> running_{false};
+  // Start/Stop state: whether threads and sockets exist. running_ only says whether the loops
+  // should run; a replay that ends clears it while the threads still need joining.
+  std::mutex lifecycle_mutex_;
+  bool started_ = false;
   UdpSocket beat_socket_;
   UdpSocket status_socket_;
   UdpSocket device_socket_;
@@ -1990,6 +2149,10 @@ void BeatClockTester::AlignToBeatNumber(uint32_t beat, uint8_t beat_within_bar,
 void BeatClockTester::AlignToBeatWithinBar(uint8_t beat_within_bar,
                                            std::chrono::steady_clock::time_point when) {
   impl_->clock.AlignToBeatWithinBar(beat_within_bar, when);
+}
+
+void BeatClockTester::AlignToBeat(std::chrono::steady_clock::time_point when) {
+  impl_->clock.AlignToBeat(when);
 }
 
 BeatClockSnapshot BeatClockTester::Snapshot(std::chrono::steady_clock::time_point now) const {
@@ -2192,6 +2355,20 @@ void PruneDevices(Session& session,
 size_t GetDeviceRecordCount(Session& session) {
   std::lock_guard<std::mutex> lock(session.impl_->devices_mutex_);
   return session.impl_->devices_.size();
+}
+
+void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std::string& from_ip) {
+  session.impl_->ProcessPacket(data.data(), data.size(), from_ip);
+}
+
+void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                        const std::string& from_ip, uint16_t port) {
+  session.impl_->ProcessPacket(data.data(), data.size(), from_ip, port);
+}
+
+bool IsLocalMaster(Session& session) {
+  std::lock_guard<std::mutex> lock(session.impl_->state_mutex_);
+  return session.impl_->state_.master;
 }
 
 }  // namespace test

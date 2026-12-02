@@ -100,6 +100,10 @@ void PruneDevices(Session& session,
                   std::chrono::steady_clock::time_point now);
 
 size_t GetDeviceRecordCount(Session& session);
+// Hands `data` to the session as if it arrived from `from_ip`.
+void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std::string& from_ip);
+// Whether the session currently reports itself as tempo master.
+bool IsLocalMaster(Session& session);
 
 }  // namespace test
 #endif

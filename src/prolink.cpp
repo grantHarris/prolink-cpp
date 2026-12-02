@@ -729,6 +729,9 @@ struct Session::Impl {
   friend void test::PruneDevices(Session& session,
                                  std::chrono::steady_clock::time_point now);
   friend size_t test::GetDeviceRecordCount(Session& session);
+  friend void test::InjectPacket(Session& session, const std::vector<uint8_t>& data,
+                                 const std::string& from_ip);
+  friend bool test::IsLocalMaster(Session& session);
 #endif
 
   explicit Impl(Config config)
@@ -756,6 +759,9 @@ struct Session::Impl {
       return false;
     }
     replay_mode_ = !config_.replay_file.empty();
+    if (replay_mode_) {  // a replay reads a capture: it must never transmit
+      config_.send_beats = config_.send_status = config_.send_announces = false;
+    }
     if (!config_.replay_file.empty()) {
       replay_stream_.open(config_.replay_file, std::ios::binary | std::ios::in);
       if (!replay_stream_) {
@@ -1064,6 +1070,19 @@ struct Session::Impl {
     return true;
   }
 
+  // A packet we sent ourselves: our device number from our own address. The same number from
+  // another host is a real device (rekordbox, another tool) and is kept.
+  bool IsOwnPacket(const uint8_t* data, size_t length, uint8_t type,
+                   const std::string& from) const {
+    if (config_.device_ip.empty() || from != config_.device_ip) {
+      return false;
+    }
+    const size_t offset = type == static_cast<uint8_t>(PacketType::kDeviceKeepAlive)
+                              ? kOffsetKeepAliveDeviceNumber
+                              : kOffsetDeviceNumber;
+    return length > offset && data[offset] == config_.device_number;
+  }
+
   void ProcessPacket(const uint8_t* data, size_t length,
                      const std::string& addr_string) {
     if (length < kHeaderSize) {
@@ -1080,6 +1099,9 @@ struct Session::Impl {
     }
     RecordPacketReceived();
     const uint8_t type = data[kPacketTypeOffset];
+    if (IsOwnPacket(data, length, type, addr_string)) {
+      return;  // our own broadcast, looped back
+    }
     switch (type) {
       case static_cast<uint8_t>(PacketType::kBeat): {
         BeatInfo info;
@@ -1715,6 +1737,19 @@ struct Session::Impl {
     return it->second.info.ip_address;
   }
 
+  // The address of a device we know. A command is never broadcast to every player: with no known
+  // address it is not sent at all.
+  std::optional<sockaddr_in> CommandAddress(uint8_t device, const char* what) {
+    const auto ip = LookupDeviceIp(device);
+    if (!ip) {
+      LogError(std::string(what) + " not sent: device " + std::to_string(device) +
+                   " has no known address",
+               &config_);
+      return std::nullopt;
+    }
+    return MakeSockaddr(*ip, kBeatPort);
+  }
+
   // Build and send a sync control packet to a device.
   void SendSyncControlInternal(uint8_t target_device, SyncCommand command) {
     std::vector<uint8_t> payload(kControlPayloadSize, 0x00);
@@ -1727,10 +1762,9 @@ struct Session::Impl {
     payload[kControlPayloadCommand] = static_cast<uint8_t>(command);
 
     const auto packet = BuildPacket(PacketType::kSyncControl, config_.device_name, payload);
-    const auto target_ip = LookupDeviceIp(target_device);
-    const auto addr = MakeSockaddr(target_ip.value_or(config_.broadcast_address),
-                                   kBeatPort);
-    const ssize_t result = beat_socket_.SendTo(packet, addr);
+    const auto addr = CommandAddress(target_device, "sync control");
+    if (!addr) return;
+    const ssize_t result = beat_socket_.SendTo(packet, *addr);
     RecordSendResult("sync_control", result, packet.size());
   }
 
@@ -1746,10 +1780,9 @@ struct Session::Impl {
 
     const auto packet =
         BuildPacket(PacketType::kMasterHandoffRequest, config_.device_name, payload);
-    const auto target_ip = LookupDeviceIp(target_device);
-    const auto addr = MakeSockaddr(target_ip.value_or(config_.broadcast_address),
-                                   kBeatPort);
-    const ssize_t result = beat_socket_.SendTo(packet, addr);
+    const auto addr = CommandAddress(target_device, "master handoff request");
+    if (!addr) return;
+    const ssize_t result = beat_socket_.SendTo(packet, *addr);
     RecordSendResult("master_handoff_request", result, packet.size());
   }
 
@@ -1802,15 +1835,17 @@ struct Session::Impl {
 
     const auto packet =
         BuildPacket(PacketType::kMasterHandoffResponse, config_.device_name, payload);
-    const auto target_ip = LookupDeviceIp(target_device);
-    const auto addr = MakeSockaddr(target_ip.value_or(config_.broadcast_address),
-                                   kBeatPort);
-    const ssize_t result = beat_socket_.SendTo(packet, addr);
+    const auto addr = CommandAddress(target_device, "master handoff response");
+    if (!addr) return;
+    const ssize_t result = beat_socket_.SendTo(packet, *addr);
     RecordSendResult("master_handoff_response", result, packet.size());
   }
 
   // Respond to an incoming sync control packet.
   void HandleSyncControl(uint8_t sender_device, uint8_t command) {
+    if (!config_.send_status) {
+      return;  // a session that does not act as a player takes no commands
+    }
     switch (command) {
       case static_cast<uint8_t>(SyncCommand::kEnableSync):
         SetSynced(true);
@@ -1829,6 +1864,9 @@ struct Session::Impl {
 
   // Respond to a master handoff request when we are the master.
   void HandleMasterHandoffRequest(uint8_t requester) {
+    if (!config_.send_status) {
+      return;  // a session that sends no status is never master, so it has nothing to hand off
+    }
     bool should_respond = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2222,6 +2260,15 @@ void PruneDevices(Session& session,
 size_t GetDeviceRecordCount(Session& session) {
   std::lock_guard<std::mutex> lock(session.impl_->devices_mutex_);
   return session.impl_->devices_.size();
+}
+
+void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std::string& from_ip) {
+  session.impl_->ProcessPacket(data.data(), data.size(), from_ip);
+}
+
+bool IsLocalMaster(Session& session) {
+  std::lock_guard<std::mutex> lock(session.impl_->state_mutex_);
+  return session.impl_->state_.master;
 }
 
 }  // namespace test

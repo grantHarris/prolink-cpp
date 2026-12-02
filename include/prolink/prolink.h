@@ -296,7 +296,10 @@ class Session {
   void SetStatusCallback(StatusCallback cb);
   /// Set callback invoked when a device keep-alive is observed/updated.
   void SetDeviceCallback(DeviceCallback cb);
-  /// Set callback invoked on device lifecycle events (seen/updated/expired).
+  /// Set callback invoked on device lifecycle events (seen/updated/expired). Seen and updated
+  /// events come from the receive thread, expired events from the prune thread. Device events
+  /// come one at a time and in order, so a device callback must not wait for another thread that
+  /// gives this session packets.
   void SetDeviceEventCallback(DeviceEventCallback cb);
 
   /// Update local tempo (BPM) for beat/status sending. Limited to 1-655.35; a value that is not

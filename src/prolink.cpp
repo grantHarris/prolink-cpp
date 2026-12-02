@@ -1748,6 +1748,8 @@ struct Session::Impl {
   }
 
   void RunPrune(std::chrono::steady_clock::time_point now) {
+    // Held across the change and its events, so device events come one at a time and in order.
+    std::lock_guard<std::mutex> events(device_event_mutex_);
     std::vector<DeviceInfo> expired;
     {
       std::lock_guard<std::mutex> lock(devices_mutex_);
@@ -1886,6 +1888,7 @@ struct Session::Impl {
     if (info.device_number == 0x19 && info.device_name == "NXS-GW") {
       return;
     }
+    std::lock_guard<std::mutex> events(device_event_mutex_);  // see RunPrune
     const auto now = std::chrono::steady_clock::now();
     DeviceInfo snapshot;
     DeviceEventType event_type = DeviceEventType::kSeen;
@@ -1962,6 +1965,7 @@ struct Session::Impl {
     if (device_number == 0) {
       return;
     }
+    std::lock_guard<std::mutex> events(device_event_mutex_);  // see RunPrune
     const auto now = std::chrono::steady_clock::now();
     DeviceInfo snapshot;
     DeviceEventType event_type = DeviceEventType::kSeen;
@@ -2247,6 +2251,8 @@ struct Session::Impl {
   StatusCallback status_cb_;
   DeviceCallback device_cb_;
   DeviceEventCallback device_event_cb_;
+  // Taken first, then devices_mutex_: a device change and its callbacks happen as one step.
+  std::mutex device_event_mutex_;
   mutable std::mutex error_mutex_;  // guards start_error_
   std::string start_error_;
   SessionMetricsAtomic metrics_;

@@ -575,6 +575,25 @@ struct KeepAliveInfo {
 };
 
 // Parse a keep-alive packet (type 0x06) from port 50000.
+// Which port each packet type comes on. A type means different things on different ports: 0x0a on
+// 50000 is a startup hello, not a CDJ status. Port 0 (a replay, an injected packet) accepts any
+// type.
+bool ExpectedOnPort(uint8_t type, uint16_t port) {
+  switch (port) {
+    case kAnnouncePort:
+      return type == static_cast<uint8_t>(PacketType::kDeviceKeepAlive);
+    case kBeatPort:
+      return type == static_cast<uint8_t>(PacketType::kBeat) ||
+             type == static_cast<uint8_t>(PacketType::kSyncControl) ||
+             type == static_cast<uint8_t>(PacketType::kMasterHandoffRequest) ||
+             type == static_cast<uint8_t>(PacketType::kMasterHandoffResponse);
+    case kStatusPort:
+      return type == static_cast<uint8_t>(PacketType::kCdjStatus);
+    default:
+      return true;
+  }
+}
+
 bool ParseKeepAlive(const uint8_t* data, size_t length, KeepAliveInfo* out) {
   if (!out || length < kKeepAlivePacketSize || !HasHeader(data, length)) {
     return false;
@@ -743,6 +762,8 @@ struct Session::Impl {
   friend size_t test::GetDeviceRecordCount(Session& session);
   friend void test::InjectPacket(Session& session, const std::vector<uint8_t>& data,
                                  const std::string& from_ip);
+  friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                                       const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
 #endif
 
@@ -1149,7 +1170,7 @@ struct Session::Impl {
   }
 
   void ProcessPacket(const uint8_t* data, size_t length,
-                     const std::string& addr_string) {
+                     const std::string& addr_string, uint16_t port = 0) {
     if (length < kHeaderSize) {
       RecordParseError();
       return;
@@ -1166,6 +1187,9 @@ struct Session::Impl {
     const uint8_t type = data[kPacketTypeOffset];
     if (IsOwnPacket(data, length, type, addr_string)) {
       return;  // our own broadcast, looped back
+    }
+    if (!ExpectedOnPort(type, port)) {
+      return;  // another packet that shares this type byte on another port
     }
     switch (type) {
       case static_cast<uint8_t>(PacketType::kBeat): {
@@ -1284,7 +1308,7 @@ struct Session::Impl {
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr));
+          ProcessPacket(buffer.data(), length, AddrToString(addr), kBeatPort);
         }
       }
       if (status_fd >= 0 && FD_ISSET(status_fd, &readfds)) {
@@ -1295,7 +1319,7 @@ struct Session::Impl {
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr));
+          ProcessPacket(buffer.data(), length, AddrToString(addr), kStatusPort);
         }
       }
       if (device_fd >= 0 && FD_ISSET(device_fd, &readfds)) {
@@ -1306,7 +1330,7 @@ struct Session::Impl {
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr));
+          ProcessPacket(buffer.data(), length, AddrToString(addr), kAnnouncePort);
         }
       }
     }
@@ -2335,6 +2359,11 @@ size_t GetDeviceRecordCount(Session& session) {
 
 void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std::string& from_ip) {
   session.impl_->ProcessPacket(data.data(), data.size(), from_ip);
+}
+
+void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                        const std::string& from_ip, uint16_t port) {
+  session.impl_->ProcessPacket(data.data(), data.size(), from_ip, port);
 }
 
 bool IsLocalMaster(Session& session) {

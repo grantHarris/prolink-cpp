@@ -77,3 +77,35 @@ TEST(ListenSafetyTest, ASecondSessionCannotShareThePorts) {
 }
 
 }  // namespace
+
+namespace {
+
+// A packet type means different things on different ports: 0x0a on 50000 is a startup hello, not
+// a CDJ status. These 37 bytes are a DJM-900NXS2 hello, captured on port 50000.
+TEST(PortDispatch, AHelloOnTheAnnouncePortIsNotAStatus) {
+  const std::vector<uint8_t> hello = {
+      0x51, 0x73, 0x70, 0x74, 0x31, 0x57, 0x6d, 0x4a, 0x4f, 0x4c, 0x0a, 0x00, 0x44,
+      0x4a, 0x4d, 0x2d, 0x39, 0x30, 0x30, 0x4e, 0x58, 0x53, 0x32, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x25, 0x03};
+  prolink::Session session{prolink::Config{}};
+  int statuses = 0;
+  session.SetStatusCallback([&](const prolink::StatusInfo&) { ++statuses; });
+  prolink::test::InjectPacketOnPort(session, hello, "169.254.28.50", 50000);
+  EXPECT_EQ(statuses, 0);
+  EXPECT_EQ(session.GetMetrics().parse_errors, 0u);
+}
+
+// A CDJ status still parses on its own port.
+TEST(PortDispatch, AStatusOnTheStatusPortIsParsed) {
+  prolink::Session session{prolink::Config{}};
+  int statuses = 0;
+  session.SetStatusCallback([&](const prolink::StatusInfo&) { ++statuses; });
+  prolink::test::InjectPacketOnPort(
+      session,
+      prolink::test::BuildStatusPacket(2, "CDJ-3000", 12000, prolink::kNeutralPitch, 1, 1, false,
+                                       false, true, 0xff),
+      "169.254.20.2", 50002);
+  EXPECT_EQ(statuses, 1);
+}
+
+}  // namespace

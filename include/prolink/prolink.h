@@ -29,6 +29,8 @@ void PruneDevices(Session& session,
                   std::chrono::steady_clock::time_point now);
 size_t GetDeviceRecordCount(Session& session);
 void InjectPacket(Session& session, const std::vector<uint8_t>& data, const std::string& from_ip);
+void InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                        const std::string& from_ip, uint16_t port);
 bool IsLocalMaster(Session& session);
 }  // namespace test
 #endif
@@ -343,6 +345,8 @@ class Session {
   friend size_t test::GetDeviceRecordCount(Session& session);
   friend void test::InjectPacket(Session& session, const std::vector<uint8_t>& data,
                                  const std::string& from_ip);
+  friend void test::InjectPacketOnPort(Session& session, const std::vector<uint8_t>& data,
+                                       const std::string& from_ip, uint16_t port);
   friend bool test::IsLocalMaster(Session& session);
 #endif
 };

@@ -528,6 +528,12 @@ bool DiscoverPort(const std::string& ip, const RemoteDbOptions& options, uint16_
     *error = "port discovery: the player has no dbserver";
     return false;
   }
+  // A dbserver listens on an unprivileged port (1051 on the players we know); a reply that names
+  // a system service (ssh, http) is not one.
+  if (*out_port < 1024) {
+    *error = "port discovery: the dbserver port " + std::to_string(*out_port) + " is not allowed";
+    return false;
+  }
   return true;
 }
 

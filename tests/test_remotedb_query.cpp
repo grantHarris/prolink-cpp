@@ -302,5 +302,17 @@ TEST(RemoteDbQuery, EverySocketIsCloseOnExec) {
   EXPECT_TRUE(db_flags[0] & FD_CLOEXEC) << "the dbserver socket";
 }
 
+// Port discovery must not send the client to a privileged port (22, 80, ...) of the player.
+TEST(RemoteDbQuery, APrivilegedDbserverPortIsRefused) {
+  PlayerConfig config;
+  config.respond = Player();
+  config.port_reply = 1000;  // nothing listens there; binding it needs root
+  FakePlayer player(std::move(config));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, Options(&log)));
+  EXPECT_NE(log.find("port 1000 is not allowed"), std::string::npos) << log;
+}
+
 }  // namespace
 }  // namespace prolink

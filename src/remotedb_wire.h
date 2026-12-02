@@ -58,12 +58,13 @@ std::string DecodeUtf16Be(const uint8_t* data, size_t byte_len);
 // dbserver has nothing to say about those.
 std::optional<uint16_t> MetadataRequestFor(uint8_t track_slot, uint8_t track_type);
 
-// Reads the items of a metadata menu (after its header) into `out`: at most `available` items,
-// then the footer. A read that fails after some items keeps them: a player that drops the
-// connection before the footer still gave us a title. False when no item was read, or when the
-// menu breaks its framing: more items than announced, or a message that is neither an item nor
-// the footer.
-bool ReadMetadataMenu(ByteSource& src, uint32_t available, TrackMetadata* out, std::string* error);
+// Reads the items of a metadata menu (after its header) into `out`: at most `available` items of
+// transaction `txid`, then the footer. A read that fails after some items keeps them: a player
+// that drops the connection before the footer still gave us a title. False when no item was
+// read, or when the menu breaks its framing: a message of another transaction, more items than
+// announced, or a message that is neither an item nor the footer.
+bool ReadMetadataMenu(ByteSource& src, uint32_t available, uint32_t txid, TrackMetadata* out,
+                      std::string* error);
 
 // A send to a peer that has gone must fail, not raise SIGPIPE and kill the host process.
 void ConfigureNoSigPipe(int fd);

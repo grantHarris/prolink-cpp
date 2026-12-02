@@ -318,7 +318,8 @@ bool SendAll(int fd, const uint8_t* data, size_t len) {
   return true;
 }
 
-bool ReadMetadataMenu(ByteSource& src, uint32_t available, TrackMetadata* out, std::string* error) {
+bool ReadMetadataMenu(ByteSource& src, uint32_t available, uint32_t txid, TrackMetadata* out,
+                      std::string* error) {
   constexpr uint16_t kMenuItem = 0x4101;
   constexpr uint16_t kMenuFooter = 0x4201;
   // Menu item types.
@@ -333,6 +334,10 @@ bool ReadMetadataMenu(ByteSource& src, uint32_t available, TrackMetadata* out, s
   ParsedMessage msg;
   for (uint32_t i = 0; i <= available; ++i) {  // the items, then the footer
     if (!ReadMessage(src, &msg, error)) break;  // keep what we have
+    if (msg.txid != txid) {
+      *error = "a menu message of another transaction (" + std::to_string(msg.txid) + ")";
+      return false;
+    }
     if (msg.type == kMenuFooter) break;
     if (i == available) {
       *error = msg.type == kMenuItem
@@ -543,13 +548,19 @@ bool DiscoverPort(const std::string& ip, const RemoteDbOptions& options, uint16_
   return true;
 }
 
-bool Exchange(TcpSocket& sock, const std::vector<uint8_t>& request, ParsedMessage* reply,
-              std::string* error) {
-  if (!sock.Send(request)) {
+// Sends a request and reads its reply; the reply must carry the request's transaction id.
+bool Exchange(TcpSocket& sock, uint32_t txid, uint16_t type, const std::vector<FieldValue>& args,
+              ParsedMessage* reply, std::string* error) {
+  if (!sock.Send(detail::BuildMessage(txid, type, args))) {
     *error = "send failed";
     return false;
   }
-  return detail::ReadMessage(sock, reply, error);
+  if (!detail::ReadMessage(sock, reply, error)) return false;
+  if (reply->txid != txid) {
+    *error = "a reply of another transaction (" + std::to_string(reply->txid) + ")";
+    return false;
+  }
+  return true;
 }
 
 bool ConnectAndSetup(const std::string& device_ip, uint8_t device_number,
@@ -568,9 +579,9 @@ bool ConnectAndSetup(const std::string& device_ip, uint8_t device_number,
   }
 
   // The introduction names the device number we query as.
+  constexpr uint32_t kIntroTxid = 0xfffffffe;
   ParsedMessage resp;
-  if (!Exchange(sock, detail::BuildMessage(0xfffffffe, kMsgIntroduction, {MakeUInt32(device_number)}),
-                &resp, error)) {
+  if (!Exchange(sock, kIntroTxid, kMsgIntroduction, {MakeUInt32(device_number)}, &resp, error)) {
     *error = "introduction: " + *error;
     return false;
   }
@@ -600,15 +611,18 @@ std::optional<TrackMetadata> QueryMetadata(const std::string& device_ip, uint8_t
   TcpSocket sock(options.timeout_ms);
   if (!ConnectAndSetup(device_ip, device_number, options, sock, error)) return std::nullopt;
 
-  uint32_t txid = 1;
   const uint32_t lookup = MakeLookupDescriptor(device_number, track_slot, track_type);
   ParsedMessage resp;
-  if (!Exchange(sock, detail::BuildMessage(txid++, *request, {MakeUInt32(lookup), MakeUInt32(track_id)}),
-                &resp, error)) {
+  if (!Exchange(sock, 1, *request, {MakeUInt32(lookup), MakeUInt32(track_id)}, &resp, error)) {
     return std::nullopt;
   }
   if (resp.type != kMsgSuccess || resp.args.size() < 2) {
     *error = "metadata request refused";
+    return std::nullopt;
+  }
+  // A success reply echoes the request type in args[0].
+  if (resp.args[0].uint_val != *request) {
+    *error = "the reply does not answer the metadata request";
     return std::nullopt;
   }
   const uint32_t available = resp.args[1].uint_val;
@@ -622,20 +636,20 @@ std::optional<TrackMetadata> QueryMetadata(const std::string& device_ip, uint8_t
   }
 
   // Render the menu: [descriptor, offset, count, 0, total, 0x0c].
-  if (!sock.Send(detail::BuildMessage(txid++, kMsgRenderMenu,
-                                      {MakeUInt32(lookup), MakeUInt32(0), MakeUInt32(available),
-                                       MakeUInt32(0), MakeUInt32(available), MakeUInt32(0x0c)}))) {
-    *error = "send failed";
+  constexpr uint32_t kMenuTxid = 2;
+  if (!Exchange(sock, kMenuTxid, kMsgRenderMenu,
+                {MakeUInt32(lookup), MakeUInt32(0), MakeUInt32(available), MakeUInt32(0),
+                 MakeUInt32(available), MakeUInt32(0x0c)},
+                &resp, error)) {
     return std::nullopt;
   }
-  if (!detail::ReadMessage(sock, &resp, error)) return std::nullopt;
   if (resp.type != kMsgMenuHeader) {
     *error = "the menu did not start with a header";
     return std::nullopt;
   }
 
   TrackMetadata metadata;
-  if (!detail::ReadMetadataMenu(sock, available, &metadata, error)) return std::nullopt;
+  if (!detail::ReadMetadataMenu(sock, available, kMenuTxid, &metadata, error)) return std::nullopt;
   return metadata;
 }
 
@@ -651,8 +665,8 @@ std::vector<uint8_t> QueryArt(const std::string& device_ip, uint8_t device_numbe
 
   const uint32_t lookup = MakeLookupDescriptor(device_number, track_slot, track_type);
   ParsedMessage resp;
-  if (!Exchange(sock, detail::BuildMessage(1, kMsgSetupArtwork, {MakeUInt32(lookup), MakeUInt32(artwork_id)}),
-                &resp, error)) {
+  if (!Exchange(sock, 1, kMsgSetupArtwork, {MakeUInt32(lookup), MakeUInt32(artwork_id)}, &resp,
+                error)) {
     return {};
   }
   if (resp.type != kMsgArtwork) {

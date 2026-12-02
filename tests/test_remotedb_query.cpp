@@ -314,5 +314,54 @@ TEST(RemoteDbQuery, APrivilegedDbserverPortIsRefused) {
   EXPECT_NE(log.find("port 1000 is not allowed"), std::string::npos) << log;
 }
 
+// Each reply must carry its request's transaction id: a stale, interleaved or spoofed reply of
+// another transaction must not fill in the track.
+TEST(RemoteDbQuery, AReplyOfAnotherTransactionIsRefused) {
+  FakePlayer player(PlayerExcept([](const ParsedMessage& m) -> std::vector<uint8_t> {
+    if (m.type != 0x2002) return {};
+    return BuildMessage(m.txid + 0x1000, 0x4000, {MakeUInt32(0x2002), MakeUInt32(2)});
+  }));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, Options(&log)));
+  EXPECT_NE(log.find("another transaction"), std::string::npos) << log;
+}
+
+TEST(RemoteDbQuery, AnIntroductionReplyOfAnotherTransactionIsRefused) {
+  FakePlayer player(PlayerExcept([](const ParsedMessage& m) -> std::vector<uint8_t> {
+    if (m.type != 0x0000) return {};
+    return BuildMessage(1, 0x4000, {MakeUInt32(0), MakeUInt32(0)});
+  }));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, Options(&log)));
+  EXPECT_NE(log.find("introduction"), std::string::npos) << log;
+}
+
+TEST(RemoteDbQuery, MenuItemsOfAnotherTransactionAreRefused) {
+  FakePlayer player(PlayerExcept([](const ParsedMessage& m) -> std::vector<uint8_t> {
+    if (m.type != 0x3000) return {};
+    const uint32_t other = m.txid + 0x1000;
+    return Cat({BuildMessage(m.txid, 0x4001, {}), Item(other, 0x04, "Windowlicker"),
+                Item(other, 0x07, "Aphex Twin"), BuildMessage(other, 0x4201, {})});
+  }));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, Options(&log)));
+  EXPECT_NE(log.find("another transaction"), std::string::npos) << log;
+}
+
+// A success reply to the metadata request echoes the request type in args[0].
+TEST(RemoteDbQuery, AReplyThatEchoesAnotherRequestIsRefused) {
+  FakePlayer player(PlayerExcept([](const ParsedMessage& m) -> std::vector<uint8_t> {
+    if (m.type != 0x2002) return {};
+    return BuildMessage(m.txid, 0x4000, {MakeUInt32(0x2202), MakeUInt32(2)});
+  }));
+  SKIP_UNLESS_LISTENING(player);
+  std::string log;
+  EXPECT_FALSE(QueryTrackMetadata("127.0.0.1", 1, 42, 3, 1, Options(&log)));
+  EXPECT_NE(log.find("does not answer"), std::string::npos) << log;
+}
+
 }  // namespace
 }  // namespace prolink

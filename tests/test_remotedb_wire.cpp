@@ -167,7 +167,7 @@ TEST(RemoteDbWire, KeepsTheItemsReadBeforeTheConnectionEnds) {
   BufferSource src(bytes);  // two of three items, then the end
   TrackMetadata metadata;
   std::string error;
-  EXPECT_TRUE(ReadMetadataMenu(src, 3, &metadata, &error)) << error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 3, 2, &metadata, &error)) << error;
   EXPECT_EQ(metadata.title, "Windowlicker");
   EXPECT_EQ(metadata.artist, "Aphex Twin");
 }
@@ -176,7 +176,7 @@ TEST(RemoteDbWire, AMenuWithNoItemsBeforeTheEndFails) {
   BufferSource src({});
   TrackMetadata metadata;
   std::string error;
-  EXPECT_FALSE(ReadMetadataMenu(src, 3, &metadata, &error));
+  EXPECT_FALSE(ReadMetadataMenu(src, 3, 2, &metadata, &error));
 }
 
 std::vector<uint8_t> Cat(std::initializer_list<std::vector<uint8_t>> parts) {
@@ -190,7 +190,7 @@ TEST(RemoteDbWire, AMenuEndsWithItsFooter) {
                         BuildMessage(2, 0x4201, {})}));
   TrackMetadata metadata;
   std::string error;
-  EXPECT_TRUE(ReadMetadataMenu(src, 2, &metadata, &error)) << error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 2, 2, &metadata, &error)) << error;
   EXPECT_EQ(metadata.title, "Windowlicker");
   EXPECT_EQ(metadata.artist, "Aphex Twin");
 }
@@ -201,7 +201,7 @@ TEST(RemoteDbWire, AMenuItemBeyondTheAnnouncedCountIsRefused) {
                         BuildMessage(2, 0x4201, {})}));
   TrackMetadata metadata;
   std::string error;
-  EXPECT_FALSE(ReadMetadataMenu(src, 1, &metadata, &error));
+  EXPECT_FALSE(ReadMetadataMenu(src, 1, 2, &metadata, &error));
   EXPECT_NE(metadata.title, "Injected title");
   EXPECT_NE(error.find("more items than the 1 announced"), std::string::npos) << error;
 }
@@ -210,7 +210,7 @@ TEST(RemoteDbWire, AMessageOtherThanTheFooterAfterTheItemsIsRefused) {
   BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), BuildMessage(2, 0x4000, {})}));
   TrackMetadata metadata;
   std::string error;
-  EXPECT_FALSE(ReadMetadataMenu(src, 1, &metadata, &error));
+  EXPECT_FALSE(ReadMetadataMenu(src, 1, 2, &metadata, &error));
   EXPECT_NE(error.find("footer"), std::string::npos) << error;
 }
 
@@ -219,7 +219,7 @@ TEST(RemoteDbWire, KeepsAllTheItemsWhenTheFooterDoesNotArrive) {
   BufferSource src(Cat({MenuItem(0x04, "Windowlicker"), MenuItem(0x07, "Aphex Twin")}));
   TrackMetadata metadata;
   std::string error;
-  EXPECT_TRUE(ReadMetadataMenu(src, 2, &metadata, &error)) << error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 2, 2, &metadata, &error)) << error;
   EXPECT_EQ(metadata.title, "Windowlicker");
 }
 

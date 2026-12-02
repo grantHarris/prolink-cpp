@@ -2,6 +2,7 @@
 
 #include "remotedb_wire.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -113,27 +114,55 @@ bool ReadFieldUInt32(ByteSource& src, uint32_t* out, const char* what, std::stri
   return true;
 }
 
+// Reads at most this many bytes at a time into a field's buffer.
+constexpr size_t kReadChunk = 64 * 1024;
+
+// Takes `len` bytes from what is left of a message's kMaxMessageBytes; false when they do not fit.
+bool TakeFromBudget(size_t len, size_t* budget, std::string* error) {
+  if (len > *budget) {
+    *error = "message too large: its fields pass " + std::to_string(kMaxMessageBytes) + " bytes";
+    return false;
+  }
+  *budget -= len;
+  return true;
+}
+
+// Reads `len` bytes into `out`, which grows as the bytes arrive: a length that the peer announces
+// but does not send costs at most one chunk, not the whole length.
+bool ReadPayload(ByteSource& src, size_t len, std::vector<uint8_t>* out) {
+  out->clear();
+  while (out->size() < len) {
+    const size_t got = out->size();
+    const size_t n = std::min(kReadChunk, len - got);
+    if (out->capacity() < got + n) out->reserve(std::min(len, std::max(got * 2, got + n)));
+    out->resize(got + n);
+    if (!src.ReadExact(out->data() + got, n)) return false;
+  }
+  return true;
+}
+
 // The bytes of a binary field after its type byte: a length, then that many bytes.
-bool ReadBinaryBody(ByteSource& src, std::vector<uint8_t>* out, std::string* error) {
+bool ReadBinaryBody(ByteSource& src, std::vector<uint8_t>* out, std::string* error,
+                    uint32_t max_bytes, size_t* budget) {
   uint8_t buf[4];
   if (!src.ReadExact(buf, 4)) {
     *error = "connection ended in a binary length";
     return false;
   }
   const uint32_t len = ReadBe32(buf);
-  if (len > kMaxBinaryBytes) {
+  if (len > max_bytes) {
     *error = "binary field too large: " + std::to_string(len) + " bytes";
     return false;
   }
-  out->resize(len);
-  if (len > 0 && !src.ReadExact(out->data(), len)) {
+  if (!TakeFromBudget(len, budget, error)) return false;
+  if (!ReadPayload(src, len, out)) {
     *error = "connection ended in a binary field";
     return false;
   }
   return true;
 }
 
-bool ReadArgField(ByteSource& src, FieldValue* out, std::string* error) {
+bool ReadArgField(ByteSource& src, FieldValue* out, std::string* error, size_t* budget) {
   uint8_t tag = 0;
   if (!src.ReadExact(&tag, 1)) {
     *error = "connection ended before an argument";
@@ -159,8 +188,10 @@ bool ReadArgField(ByteSource& src, FieldValue* out, std::string* error) {
         *error = "string field too large: " + std::to_string(chars) + " characters";
         return false;
       }
-      std::vector<uint8_t> bytes(static_cast<size_t>(chars) * 2);
-      if (!bytes.empty() && !src.ReadExact(bytes.data(), bytes.size())) {
+      const size_t len = static_cast<size_t>(chars) * 2;
+      if (!TakeFromBudget(len, budget, error)) return false;
+      std::vector<uint8_t> bytes;
+      if (!ReadPayload(src, len, &bytes)) {
         *error = "connection ended in a string";
         return false;
       }
@@ -170,7 +201,7 @@ bool ReadArgField(ByteSource& src, FieldValue* out, std::string* error) {
     }
     case kFieldBinary:
       out->arg_type = kArgTypeBinary;
-      return ReadBinaryBody(src, &out->bin_val, error);
+      return ReadBinaryBody(src, &out->bin_val, error, kMaxBinaryBytes, budget);
     default:
       *error = "unknown argument field type";
       return false;
@@ -243,19 +274,26 @@ bool ReadMessage(ByteSource& src, ParsedMessage* out, std::string* error) {
   }
 
   std::vector<uint8_t> arg_types;
+  size_t list_budget = kMaxArgs;
   if (!ReadTag(src, kFieldBinary, "argument type list", error)) return false;
-  if (!ReadBinaryBody(src, &arg_types, error)) return false;
+  if (!ReadBinaryBody(src, &arg_types, error, kMaxArgs, &list_budget)) return false;
+  if (arg_types.size() != kMaxArgs) {
+    *error = "an argument type list of " + std::to_string(arg_types.size()) + " bytes";
+    return false;
+  }
+
+  size_t budget = kMaxMessageBytes;  // the strings and binaries of the arguments together
 
   out->args.assign(arg_count, FieldValue{});
   for (uint8_t i = 0; i < arg_count; ++i) {
-    const uint8_t expected = i < arg_types.size() ? arg_types[i] : 0;
+    const uint8_t expected = arg_types[i];
     // Quirk: a binary arg after a UInt32 of 0 is empty and is not sent on the wire.
     if (expected == kArgTypeBinary && i > 0 && out->args[i - 1].arg_type == kArgTypeUInt32 &&
         out->args[i - 1].uint_val == 0) {
       out->args[i].arg_type = kArgTypeBinary;
       continue;
     }
-    if (!ReadArgField(src, &out->args[i], error)) {
+    if (!ReadArgField(src, &out->args[i], error, &budget)) {
       *error = "argument " + std::to_string(i) + ": " + *error;
       return false;
     }

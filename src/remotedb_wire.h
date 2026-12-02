@@ -17,9 +17,11 @@ constexpr uint8_t kArgTypeBinary = 0x03;
 
 // Limits on lengths that come from the network. Album art is about 100 KB and the largest analysis
 // blobs (detailed waveforms) a few MB, so these are generous but keep a bad length from asking for
-// gigabytes.
+// gigabytes. kMaxMessageBytes is for the strings and binaries of one message's arguments
+// together.
 constexpr uint32_t kMaxBinaryBytes = 16u * 1024 * 1024;
 constexpr uint32_t kMaxStringChars = 64u * 1024;
+constexpr uint32_t kMaxMessageBytes = 16u * 1024 * 1024;
 constexpr uint8_t kMaxArgs = 12;  // the type list has 12 entries
 
 struct FieldValue {
@@ -46,7 +48,10 @@ FieldValue MakeUInt32(uint32_t val);
 std::vector<uint8_t> BuildMessage(uint32_t txid, uint16_t type,
                                   const std::vector<FieldValue>& args);
 
-// Reads one message. On failure returns false and says why in `error`.
+// Reads one message. On failure returns false and says why in `error`. The argument type list
+// must be 12 bytes. A field longer than its limit, or one that takes the message past
+// kMaxMessageBytes, is refused before its bytes are read; a field's buffer grows as its bytes
+// arrive.
 bool ReadMessage(ByteSource& src, ParsedMessage* out, std::string* error);
 
 // UTF-16BE to UTF-8. Reads at most `byte_len` bytes, stops at the first NUL, combines surrogate

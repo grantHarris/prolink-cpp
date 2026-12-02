@@ -318,6 +318,59 @@ bool SendAll(int fd, const uint8_t* data, size_t len) {
   return true;
 }
 
+bool ReadMetadataMenu(ByteSource& src, uint32_t available, TrackMetadata* out, std::string* error) {
+  constexpr uint16_t kMenuItem = 0x4101;
+  constexpr uint16_t kMenuFooter = 0x4201;
+  // Menu item types.
+  constexpr uint32_t kItemTrack = 0x0004;
+  constexpr uint32_t kItemArtist = 0x0007;
+  constexpr uint32_t kItemAlbum = 0x0002;
+  constexpr uint32_t kItemGenre = 0x0006;
+  constexpr uint32_t kItemKey = 0x000f;
+  constexpr uint32_t kItemDuration = 0x000b;
+
+  bool any = false;
+  ParsedMessage msg;
+  for (uint32_t i = 0; i <= available; ++i) {  // the items, then the footer
+    if (!ReadMessage(src, &msg, error)) break;  // keep what we have
+    if (msg.type == kMenuFooter) break;
+    if (msg.type != kMenuItem) {
+      *error = "unexpected message in the menu";
+      break;
+    }
+    // Menu item: [1] main id, [3] label, [6] item type, [8] artwork id.
+    if (msg.args.size() < 12) continue;
+    const uint32_t item_type = msg.args[6].uint_val & 0xffff;  // CDJ-3000 sets high bits
+    const std::string& label = msg.args[3].str_val;
+    any = true;
+    switch (item_type) {
+      case kItemTrack:
+        out->title = label;
+        out->artwork_id = msg.args[8].uint_val;
+        break;
+      case kItemArtist:
+        out->artist = label;
+        break;
+      case kItemAlbum:
+        out->album = label;
+        break;
+      case kItemGenre:
+        out->genre = label;
+        break;
+      case kItemKey:
+        out->key = label;
+        break;
+      case kItemDuration:
+        out->duration_seconds = msg.args[1].uint_val;
+        break;
+      default:
+        break;
+    }
+  }
+  if (!any && error->empty()) *error = "the menu had no items";
+  return any;
+}
+
 }  // namespace detail
 
 namespace {
@@ -334,8 +387,6 @@ constexpr uint16_t kMsgSetupArtwork = 0x2003;
 constexpr uint16_t kMsgRenderMenu = 0x3000;
 constexpr uint16_t kMsgSuccess = 0x4000;
 constexpr uint16_t kMsgMenuHeader = 0x4001;
-constexpr uint16_t kMsgMenuItem = 0x4101;
-constexpr uint16_t kMsgMenuFooter = 0x4201;
 constexpr uint16_t kMsgArtwork = 0x4002;
 
 // "No results available" in a success reply's item count (a stale id, or the media was ejected).
@@ -343,13 +394,6 @@ constexpr uint32_t kNoResults = 0xffffffff;
 // A metadata menu has about a dozen items; more than this is a reply we do not understand.
 constexpr uint32_t kMaxMetadataItems = 64;
 
-// Menu item types.
-constexpr uint32_t kItemTrack = 0x0004;
-constexpr uint32_t kItemArtist = 0x0007;
-constexpr uint32_t kItemAlbum = 0x0002;
-constexpr uint32_t kItemGenre = 0x0006;
-constexpr uint32_t kItemKey = 0x000f;
-constexpr uint32_t kItemDuration = 0x000b;
 
 class TcpSocket : public detail::ByteSource {
  public:
@@ -563,48 +607,7 @@ std::optional<TrackMetadata> QueryMetadata(const std::string& device_ip, uint8_t
   }
 
   TrackMetadata metadata;
-  bool any = false;
-  for (uint32_t i = 0; i <= available; ++i) {  // the items, then the footer
-    if (!detail::ReadMessage(sock, &resp, error)) return std::nullopt;
-    if (resp.type == kMsgMenuFooter) break;
-    if (resp.type != kMsgMenuItem) {
-      *error = "unexpected message in the menu";
-      return std::nullopt;
-    }
-    // Menu item: [0] parent id, [1] main id, [3] label 1, [5] label 2, [6] item type,
-    // [8] artwork id.
-    if (resp.args.size() < 12) continue;
-    const uint32_t item_type = resp.args[6].uint_val & 0xffff;  // CDJ-3000 sets high bits
-    const std::string& label = resp.args[3].str_val;
-    any = true;
-    switch (item_type) {
-      case kItemTrack:
-        metadata.title = label;
-        metadata.artwork_id = resp.args[8].uint_val;
-        break;
-      case kItemArtist:
-        metadata.artist = label;
-        break;
-      case kItemAlbum:
-        metadata.album = label;
-        break;
-      case kItemGenre:
-        metadata.genre = label;
-        break;
-      case kItemKey:
-        metadata.key = label;
-        break;
-      case kItemDuration:
-        metadata.duration_seconds = resp.args[1].uint_val;
-        break;
-      default:
-        break;
-    }
-  }
-  if (!any) {
-    *error = "the menu had no items";
-    return std::nullopt;
-  }
+  if (!detail::ReadMetadataMenu(sock, available, &metadata, error)) return std::nullopt;
   return metadata;
 }
 

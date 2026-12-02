@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "prolink/remotedb.h"
+
 namespace prolink::detail {
 
 // Arg type tags in the 12-byte type list of a message.
@@ -55,6 +57,11 @@ std::string DecodeUtf16Be(const uint8_t* data, size_t byte_len);
 // an audio CD. None when there is no track or the player streams it (Beatport LINK), because the
 // dbserver has nothing to say about those.
 std::optional<uint16_t> MetadataRequestFor(uint8_t track_slot, uint8_t track_type);
+
+// Reads the items of a metadata menu (after its header) into `out`, up to `available` items and
+// the footer. A read that fails after some items keeps them: a player that drops the connection
+// before the footer still gave us a title. False when no item was read.
+bool ReadMetadataMenu(ByteSource& src, uint32_t available, TrackMetadata* out, std::string* error);
 
 // A send to a peer that has gone must fail, not raise SIGPIPE and kill the host process.
 void ConfigureNoSigPipe(int fd);

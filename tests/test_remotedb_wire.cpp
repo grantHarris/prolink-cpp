@@ -123,3 +123,60 @@ TEST(RemoteDbWire, ASendToAClosedPeerFailsWithoutSigpipe) {
 
 }  // namespace
 }  // namespace prolink::detail
+
+namespace prolink::detail {
+namespace {
+
+void PutU32(std::vector<uint8_t>& m, uint32_t v) {
+  m.insert(m.end(), {0x11, static_cast<uint8_t>(v >> 24), static_cast<uint8_t>(v >> 16),
+                     static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)});
+}
+
+void PutString(std::vector<uint8_t>& m, const std::string& ascii) {
+  const uint32_t chars = static_cast<uint32_t>(ascii.size() + 1);
+  m.insert(m.end(), {0x26, static_cast<uint8_t>(chars >> 24), static_cast<uint8_t>(chars >> 16),
+                     static_cast<uint8_t>(chars >> 8), static_cast<uint8_t>(chars)});
+  for (char c : ascii) m.insert(m.end(), {0, static_cast<uint8_t>(c)});
+  m.insert(m.end(), {0, 0});
+}
+
+// A menu item (0x4101): [0] parent, [1] main id, [2] label length, [3] label, [4] length,
+// [5] label 2, [6] item type, [7] flags, [8] artwork id, [9-11] unused.
+std::vector<uint8_t> MenuItem(uint32_t item_type, const std::string& label, uint32_t main_id = 0) {
+  std::vector<uint8_t> m = {0x11, 0x87, 0x23, 0x49, 0xae, 0x11, 0, 0, 0, 2,
+                            0x10, 0x41, 0x01, 0x0f, 12, 0x14, 0, 0, 0, 12,
+                            6, 6, 6, 2, 6, 2, 6, 6, 6, 6, 6, 6};
+  PutU32(m, 0);
+  PutU32(m, main_id);
+  PutU32(m, static_cast<uint32_t>(label.size() + 1));
+  PutString(m, label);
+  PutU32(m, 1);
+  PutString(m, "");
+  PutU32(m, item_type);
+  for (int i = 0; i < 5; ++i) PutU32(m, 0);
+  return m;
+}
+
+// A player that sends usable items and then drops the connection (no footer) still gave us a
+// title: keep it.
+TEST(RemoteDbWire, KeepsTheItemsReadBeforeTheConnectionEnds) {
+  auto bytes = MenuItem(0x04, "Windowlicker");
+  const auto artist = MenuItem(0x07, "Aphex Twin");
+  bytes.insert(bytes.end(), artist.begin(), artist.end());
+  BufferSource src(bytes);  // two of three items, then the end
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_TRUE(ReadMetadataMenu(src, 3, &metadata, &error)) << error;
+  EXPECT_EQ(metadata.title, "Windowlicker");
+  EXPECT_EQ(metadata.artist, "Aphex Twin");
+}
+
+TEST(RemoteDbWire, AMenuWithNoItemsBeforeTheEndFails) {
+  BufferSource src({});
+  TrackMetadata metadata;
+  std::string error;
+  EXPECT_FALSE(ReadMetadataMenu(src, 3, &metadata, &error));
+}
+
+}  // namespace
+}  // namespace prolink::detail

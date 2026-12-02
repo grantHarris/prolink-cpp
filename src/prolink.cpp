@@ -19,7 +19,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1382,26 +1382,27 @@ struct Session::Impl {
       return;
     }
     std::array<uint8_t, kMaxReplayPacketSize> buffer{};  // CDJ-3000 status packets reach 1152 bytes
+    struct Source {
+      UdpSocket* socket;
+      uint16_t port;
+    };
+    const std::array<Source, 3> sources = {{{&beat_socket_, kBeatPort},
+                                            {&status_socket_, kStatusPort},
+                                            {&device_socket_, kAnnouncePort}}};
     while (running_) {
-      fd_set readfds;
-      FD_ZERO(&readfds);
-      int max_fd = -1;
-      const int beat_fd = beat_socket_.fd();
-      const int status_fd = status_socket_.fd();
-      const int device_fd = device_socket_.fd();
-      if (beat_fd >= 0) {
-        FD_SET(beat_fd, &readfds);
-        max_fd = std::max(max_fd, beat_fd);
+      // poll(), not select(): select() cannot wait on a descriptor of FD_SETSIZE (1024) or more.
+      std::array<pollfd, 3> fds{};
+      std::array<const Source*, 3> polled{};
+      nfds_t count = 0;
+      for (const auto& source : sources) {
+        if (source.socket->fd() >= 0) {
+          fds[count].fd = source.socket->fd();
+          fds[count].events = POLLIN;
+          polled[count] = &source;
+          ++count;
+        }
       }
-      if (status_fd >= 0) {
-        FD_SET(status_fd, &readfds);
-        max_fd = std::max(max_fd, status_fd);
-      }
-      if (device_fd >= 0) {
-        FD_SET(device_fd, &readfds);
-        max_fd = std::max(max_fd, device_fd);
-      }
-      if (max_fd < 0) {
+      if (count == 0) {
         if (!running_) {
           return;
         }
@@ -1409,44 +1410,29 @@ struct Session::Impl {
         RequestStop();
         return;
       }
-      timeval tv{};
-      tv.tv_sec = 0;
-      tv.tv_usec = 200000;
-      const int ready = ::select(max_fd + 1, &readfds, nullptr, nullptr, &tv);
-      if (ready <= 0) {
+      const int ready = ::poll(fds.data(), count, 200);
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        Log(std::string("RecvLoop: poll failed: ") + std::strerror(errno));
+        if (!SleepFor(std::chrono::milliseconds(50))) {  // do not spin on a lasting error
+          return;
+        }
         continue;
       }
-      if (beat_fd >= 0 && FD_ISSET(beat_fd, &readfds)) {
-        sockaddr_in addr{};
-        socklen_t addr_len = sizeof(addr);
-        const ssize_t bytes = beat_socket_.RecvFrom(buffer.data(), buffer.size(),
-                                                    &addr, &addr_len);
-        if (bytes > 0) {
-          const size_t length = static_cast<size_t>(bytes);
-          CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr), kBeatPort);
+      for (nfds_t i = 0; ready > 0 && i < count; ++i) {
+        if ((fds[i].revents & (POLLIN | POLLERR)) == 0) {
+          continue;
         }
-      }
-      if (status_fd >= 0 && FD_ISSET(status_fd, &readfds)) {
         sockaddr_in addr{};
         socklen_t addr_len = sizeof(addr);
-        const ssize_t bytes = status_socket_.RecvFrom(buffer.data(), buffer.size(),
-                                                      &addr, &addr_len);
+        const ssize_t bytes =
+            polled[i]->socket->RecvFrom(buffer.data(), buffer.size(), &addr, &addr_len);
         if (bytes > 0) {
           const size_t length = static_cast<size_t>(bytes);
           CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr), kStatusPort);
-        }
-      }
-      if (device_fd >= 0 && FD_ISSET(device_fd, &readfds)) {
-        sockaddr_in addr{};
-        socklen_t addr_len = sizeof(addr);
-        const ssize_t bytes = device_socket_.RecvFrom(buffer.data(), buffer.size(),
-                                                      &addr, &addr_len);
-        if (bytes > 0) {
-          const size_t length = static_cast<size_t>(bytes);
-          CapturePacket(buffer.data(), length);
-          ProcessPacket(buffer.data(), length, AddrToString(addr), kAnnouncePort);
+          ProcessPacket(buffer.data(), length, AddrToString(addr), polled[i]->port);
         }
       }
     }

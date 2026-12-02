@@ -12,6 +12,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 
 // A capture file in the library's format: per packet, a host-order uint64 timestamp in
@@ -98,6 +100,47 @@ TEST(LifecycleTest, StopDoesNotWaitOutASleep) {
   session.Stop();
   const auto took = std::chrono::steady_clock::now() - before;
   EXPECT_LT(took, std::chrono::milliseconds(500));
+}
+
+}  // namespace
+
+namespace {
+
+// A log callback may call Stop(), even while Start() reports a configuration error. Start() must
+// log the error, and must not hold its lock while it logs, or that Stop() waits on it forever.
+TEST(LifecycleDeathTest, ALogCallbackThatStopsDoesNotDeadlockStart) {
+  EXPECT_EXIT(
+      {
+        alarm(5);  // a deadlock ends in SIGALRM instead of hanging the test run
+        prolink::Config config;
+        config.status_interval_ms = 0;  // invalid: Start() logs an error
+        prolink::Session* self = nullptr;
+        bool logged = false;
+        config.log_callback = [&](const std::string&) {
+          logged = true;
+          if (self) self->Stop();
+        };
+        prolink::Session session{config};
+        self = &session;
+        if (session.Start()) std::exit(2);
+        if (!logged) std::exit(3);  // the failure must reach the log callback
+        std::exit(0);
+      },
+      testing::ExitedWithCode(0), "");
+}
+
+// Two threads may call Stop() at once. Run under ThreadSanitizer to see a race on the thread
+// handles; in a normal build it checks that both calls return.
+TEST(LifecycleTest, ConcurrentStopsAreSafe) {
+  const auto path = WriteCapture("prolink_concurrent_stop.bin", {{1, Beat()}, {10'000'001, Beat()}});
+  prolink::Session session{ReplayConfig(path)};
+  ASSERT_TRUE(session.Start());
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  std::thread a([&] { session.Stop(); });
+  std::thread b([&] { session.Stop(); });
+  a.join();
+  b.join();
+  SUCCEED();
 }
 
 }  // namespace

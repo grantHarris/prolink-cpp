@@ -723,6 +723,10 @@ struct SessionMetricsAtomic {
   }
 };
 
+
+// The session whose worker thread this is, or nullptr. Set once when a worker starts.
+static thread_local const void* t_worker_of = nullptr;
+
 struct Session::Impl {
 #ifdef PROLINK_TESTING
   friend void test::InjectKeepAlive(Session& session,
@@ -755,7 +759,24 @@ struct Session::Impl {
   }
 
   bool Start() {
-    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    bool started = false;
+    std::string error;
+    {
+      std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+      started = StartLocked();
+      if (!started) {
+        error = start_error_;
+      }
+    }
+    // Log after the lock is released: a log callback may call Stop().
+    if (!started) {
+      LogError(error, &config_);
+    }
+    return started;
+  }
+
+  // Start() under lifecycle_mutex_. Never logs or calls back: on failure it sets start_error_.
+  bool StartLocked() {
     if (started_) {
       if (running_) {
         return true;
@@ -767,7 +788,6 @@ struct Session::Impl {
     std::string error;
     if (!config_.Validate(&error)) {
       start_error_ = error;
-      LogError(error, &config_);
       running_ = false;
       return false;
     }
@@ -779,7 +799,6 @@ struct Session::Impl {
       replay_stream_.open(config_.replay_file, std::ios::binary | std::ios::in);
       if (!replay_stream_) {
         start_error_ = "failed to open replay file: " + config_.replay_file;
-        LogError(start_error_, &config_);
         running_ = false;
         return false;
       }
@@ -789,7 +808,6 @@ struct Session::Impl {
                            std::ios::binary | std::ios::out | std::ios::trunc);
       if (!capture_stream_) {
         start_error_ = "failed to open capture file: " + config_.capture_file;
-        LogError(start_error_, &config_);
         running_ = false;
         replay_stream_.close();
         return false;
@@ -799,7 +817,6 @@ struct Session::Impl {
     const uint16_t status_port = replay_mode_ ? 0 : kStatusPort;
     if (!beat_socket_.Open(beat_port, config_.bind_address, true, config_.share_ports)) {
       start_error_ = beat_socket_.last_error();
-      LogError(start_error_, &config_);
       running_ = false;
       capture_stream_.close();
       replay_stream_.close();
@@ -807,7 +824,6 @@ struct Session::Impl {
     }
     if (!status_socket_.Open(status_port, config_.bind_address, true, config_.share_ports)) {
       start_error_ = status_socket_.last_error();
-      LogError(start_error_, &config_);
       beat_socket_.Close();
       running_ = false;
       capture_stream_.close();
@@ -817,7 +833,6 @@ struct Session::Impl {
     if (!replay_mode_) {
       if (!device_socket_.Open(kAnnouncePort, config_.bind_address, true, config_.share_ports)) {
         start_error_ = device_socket_.last_error();
-        LogError(start_error_, &config_);
         status_socket_.Close();
         beat_socket_.Close();
         running_ = false;
@@ -828,7 +843,6 @@ struct Session::Impl {
     }
     if (!announce_socket_.Open(0, config_.bind_address, true, false)) {
       start_error_ = announce_socket_.last_error();
-      LogError(start_error_, &config_);
       device_socket_.Close();
       status_socket_.Close();
       beat_socket_.Close();
@@ -839,21 +853,34 @@ struct Session::Impl {
     }
     started_ = true;
     try {
-      recv_thread_ = std::thread([this]() { RecvLoop(); });
-      beat_thread_ = std::thread([this]() { BeatLoop(); });
-      status_thread_ = std::thread([this]() { StatusLoop(); });
+      recv_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        RecvLoop();
+      });
+      beat_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        BeatLoop();
+      });
+      status_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        StatusLoop();
+      });
       if (config_.send_announces) {
-        announce_thread_ = std::thread([this]() { AnnounceLoop(); });
+        announce_thread_ = std::thread([this]() {
+          t_worker_of = this;
+          AnnounceLoop();
+        });
       }
-      prune_thread_ = std::thread([this]() { PruneLoop(); });
+      prune_thread_ = std::thread([this]() {
+        t_worker_of = this;
+        PruneLoop();
+      });
     } catch (const std::exception& ex) {
       start_error_ = std::string("thread start failed: ") + ex.what();
-      LogError(start_error_, &config_);
       StopLocked();
       return false;
     } catch (...) {
       start_error_ = "thread start failed: unknown error";
-      LogError(start_error_, &config_);
       StopLocked();
       return false;
     }
@@ -905,12 +932,9 @@ struct Session::Impl {
     state_cv_.notify_all();
   }
 
-  bool OnWorkerThread() const {
-    const auto self = std::this_thread::get_id();
-    return self == recv_thread_.get_id() || self == beat_thread_.get_id() ||
-           self == status_thread_.get_id() || self == announce_thread_.get_id() ||
-           self == prune_thread_.get_id();
-  }
+  // True on one of this session's worker threads. Each worker marks itself when it starts, so this
+  // never reads the std::thread objects that Start() assigns and Stop() joins.
+  bool OnWorkerThread() const { return t_worker_of == this; }
 
   // Waits until `deadline`, or less when Stop() is called. False means stop.
   bool SleepUntil(std::chrono::steady_clock::time_point deadline) {

@@ -26,13 +26,34 @@ TEST(PacketParsingTest, RejectUndersizedBeatPacket) {
   EXPECT_FALSE(prolink::test::ParseBeatPacket(packet, &info));
 }
 
-TEST(PacketParsingTest, SanitizeInvalidBeatWithinBar) {
+// A 0 means the player does not know the bar position (an unanalyzed track). It must stay 0, not
+// become a downbeat.
+TEST(PacketParsingTest, AnUnknownBeatWithinBarStaysZero) {
   const auto packet = prolink::test::BuildBeatPacket(
       0x02, "CDJ-2", 12000, prolink::kNeutralPitch, 0, 500, 1500);
 
   prolink::BeatInfo info;
   ASSERT_TRUE(prolink::test::ParseBeatPacket(packet, &info));
-  EXPECT_EQ(info.beat_within_bar, 1);
+  EXPECT_EQ(info.beat_within_bar, 0);
+}
+
+TEST(PacketParsingTest, AnOutOfRangeBeatWithinBarIsUnknown) {
+  const auto packet = prolink::test::BuildBeatPacket(
+      0x02, "CDJ-2", 12000, prolink::kNeutralPitch, 9, 500, 1500);
+
+  prolink::BeatInfo info;
+  ASSERT_TRUE(prolink::test::ParseBeatPacket(packet, &info));
+  EXPECT_EQ(info.beat_within_bar, 0);
+}
+
+// A mixer counts beats but has no beat grid, so its bar position means nothing.
+TEST(PacketParsingTest, AMixerBeatHasNoBarPosition) {
+  const auto packet = prolink::test::BuildBeatPacket(
+      0x21, "DJM-900NXS2", 12800, prolink::kNeutralPitch, 2, 468, 1406);
+
+  prolink::BeatInfo info;
+  ASSERT_TRUE(prolink::test::ParseBeatPacket(packet, &info));
+  EXPECT_EQ(info.beat_within_bar, 0);
 }
 
 TEST(PacketParsingTest, ParseStatusPacket) {
@@ -55,6 +76,16 @@ TEST(PacketParsingTest, ParseStatusPacket) {
   EXPECT_TRUE(info.is_playing);
   EXPECT_EQ(info.master_handoff_to, 0x04);
   EXPECT_EQ(info.beat_within_bar, 2);
+}
+
+// A player with no analyzed track reports beat-within-bar 0. It must not read as a downbeat.
+TEST(PacketParsingTest, StatusWithAnUnknownBeatWithinBarStaysZero) {
+  const auto packet = prolink::test::BuildStatusPacket(
+      0x02, "CDJ-2", 12400, prolink::kNeutralPitch, 0xffffffff, 0, false, false, true, 0xff);
+
+  prolink::StatusInfo info;
+  ASSERT_TRUE(prolink::test::ParseStatusPacket(packet, &info));
+  EXPECT_EQ(info.beat_within_bar, 0);
 }
 
 TEST(PacketParsingTest, StatusPacketMissingTrackClearsFields) {

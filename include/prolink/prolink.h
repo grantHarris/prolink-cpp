@@ -120,7 +120,8 @@ struct BeatInfo {
   uint32_t bpm = 0;
   /// Raw pitch value (0x000000 to 0x200000, neutral at 0x100000).
   uint32_t pitch = kNeutralPitch;
-  /// Beat within the bar (1-4) as reported by the device.
+  /// Beat within the bar, 1-4, or 0 when the sender does not know it (no analyzed track, or a
+  /// mixer). Never treat 0 as a downbeat.
   uint8_t beat_within_bar = 0;
   /// Time to next beat in ms at normal speed.
   uint32_t next_beat_ms = 0;
@@ -145,7 +146,8 @@ struct StatusInfo {
   uint32_t pitch = kNeutralPitch;
   /// Absolute beat number within the track, if known.
   std::optional<uint32_t> beat;  // absolute beat number
-  /// Beat within the bar (1-4) as reported by the device.
+  /// Beat within the bar, 1-4, or 0 when the sender does not know it (no analyzed track, or a
+  /// mixer). Never treat 0 as a downbeat.
   uint8_t beat_within_bar = 0;
   /// Device number being handed the master role, or 0xff if none.
   uint8_t master_handoff_to = 0xff;

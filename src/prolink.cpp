@@ -102,6 +102,7 @@ constexpr uint8_t kStatusFlagMaster = 0x20;
 constexpr uint8_t kStatusFlagSynced = 0x10;
 constexpr uint8_t kStatusFlagPlaying = 0x40;
 
+constexpr uint8_t kFirstMixerDeviceNumber = 0x21;
 constexpr size_t kBeatPacketSize = 96;
 constexpr size_t kStatusMinimumSize = 0xc8;
 
@@ -418,6 +419,12 @@ class BeatClock {
 };
 
 // Parse a beat packet (0x60 bytes) into BeatInfo.
+// Bars in Pro DJ Link are always 4 beats. A player reports 0 when it does not know the bar position
+// (no analyzed track loaded); a value outside 1-4 is treated the same, never as a downbeat.
+uint8_t KnownBeatWithinBar(uint8_t raw) {
+  return (raw >= 1 && raw <= 4) ? raw : 0;
+}
+
 bool ParseBeat(const uint8_t* data, size_t length, BeatInfo* out) {
   if (!out || length < kBeatPacketSize || !HasHeader(data, length)) {
     return false;
@@ -430,10 +437,10 @@ bool ParseBeat(const uint8_t* data, size_t length, BeatInfo* out) {
   out->device_number = data[kOffsetDeviceNumber];
   out->pitch = ReadBe24(data, kOffsetBeatPitch);
   out->bpm = ReadBe16(data, kOffsetBeatBpm);
-  out->beat_within_bar = data[kOffsetBeatWithinBar];
-  // Sanitize beat_within_bar to valid range (1-8, common values are 1-4)
-  if (out->beat_within_bar < 1 || out->beat_within_bar > 8) {
-    out->beat_within_bar = 1;
+  out->beat_within_bar = KnownBeatWithinBar(data[kOffsetBeatWithinBar]);
+  // A mixer (device 33 and up) counts beats but has no beat grid, so its bar position means nothing.
+  if (out->device_number >= kFirstMixerDeviceNumber) {
+    out->beat_within_bar = 0;
   }
   out->next_beat_ms = ReadBe32(data, kOffsetBeatNext);
   out->next_bar_ms = ReadBe32(data, kOffsetBeatNextBar);
@@ -464,11 +471,7 @@ bool ParseStatus(const uint8_t* data, size_t length, StatusInfo* out) {
     out->beat = raw_beat;
   }
   out->pitch = ReadBe24(data, kOffsetStatusPitch);
-  out->beat_within_bar = data[kOffsetStatusBeatWithinBar];
-  // Sanitize beat_within_bar to valid range (1-8, common values are 1-4)
-  if (out->beat_within_bar < 1 || out->beat_within_bar > 8) {
-    out->beat_within_bar = 1;
-  }
+  out->beat_within_bar = KnownBeatWithinBar(data[kOffsetStatusBeatWithinBar]);
   if (length > kOffsetStatusMasterHandoff) {
     out->master_handoff_to = data[kOffsetStatusMasterHandoff];
   } else {
@@ -1139,7 +1142,7 @@ struct Session::Impl {
       ReplayLoop();
       return;
     }
-    std::array<uint8_t, 512> buffer{};
+    std::array<uint8_t, kMaxReplayPacketSize> buffer{};  // CDJ-3000 status packets reach 1152 bytes
     while (running_) {
       fd_set readfds;
       FD_ZERO(&readfds);
@@ -1254,7 +1257,7 @@ struct Session::Impl {
         master_beat_number_ += 1;
         clock_.AlignToBeatNumber(master_beat_number_, info.beat_within_bar, now);
         last_sent_beat_ = 0;
-      } else {
+      } else if (info.beat_within_bar != 0) {  // 0: the master does not know its bar position
         clock_.AlignToBeatWithinBar(info.beat_within_bar, now);
         last_sent_beat_ = 0;
       }

@@ -327,7 +327,8 @@ class Session {
   /// Send a master handoff request packet to a target device.
   void SendMasterHandoffRequest(uint8_t target_device);
 
-  /// Return the last known tempo master status, if any.
+  /// Return the last known tempo master status, if any. The master can be a player or the mixer.
+  /// For the mixer, only device_number, device_name, bpm, is_master and master_handoff_to are set.
   std::optional<StatusInfo> GetTempoMaster() const;
   /// Return the list of devices discovered via keep-alive packets.
   std::vector<DeviceInfo> GetDevices() const;
